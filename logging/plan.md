@@ -15,4 +15,3 @@ Other things that will come up later:
 3. Extend RecoveryManager to SMOs. 
 
 I'm sure I've missed a few things, but for now, this will suffice. I will re inspect my assumptions after I complete the specified modifications to the BPM and B+ Tree. 
-

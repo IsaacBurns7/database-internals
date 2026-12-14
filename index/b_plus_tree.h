@@ -2,6 +2,7 @@
 
 #define INDEX_TREE
 
+#include "buffer/buffer_pool_manager.h"
 #include "storage/disk_manager.h"
 #include "storage/slotted_page.h"
 #include "common/config.h"
@@ -51,6 +52,8 @@ has access to:
 // out from under it. Contrast with BPlusTreeIterator::page_id_ below, which
 // IS held across caller-controlled gaps (separate Next() calls) and is the
 // one place in this file the generation-check machinery would actually apply.
+	//I WONDER HOW THIS IS SOLVED BY POSTGRES?
+
 struct Breadcrumb {
     page_id_t page_id;
     slot_id_t child_slot;
@@ -76,11 +79,11 @@ class BPlusTree {
         //root_page_id so it can walk for queries
         //disk manager class...
 public:
-	BPlusTree(DiskManager* disk_manager, page_id_t root_page_id, const Schema* schema,
+	BPlusTree(page_id_t root_page_id, const Schema* schema,
 	          uint32_t key_col_idx, TypeId key_type_id = TypeId::NUMERIC, uint8_t key_width = 8)
-	    : disk_manager_(disk_manager), root_page_id(root_page_id), key_type_id_(key_type_id),
+	    : root_page_id(root_page_id), key_type_id_(key_type_id),
 	      key_width_(key_width), schema_(schema), key_col_idx_(key_col_idx) {}
-
+	bool init(std::shared_ptr<BufferPoolManager> bpm){ this->bpm_ = bpm; }
 	bool insert(uint8_t* record, uint16_t len);
 	bool remove(Key key);
 	std::pair<uint8_t*, uint16_t> get(Key target);
@@ -116,7 +119,6 @@ private:
 	void redistribute(page_id_t parent_node, BTStack bt_stack, Key child);
 		//take stuff in child, give to siblings (sibling pointers!)
 		//remember to update parent keys (strict min-key)
- 	DiskManager* disk_manager_;
 	// PENDING (VPID/PPID directory): stays a bare page_id_t (VPID once the
 	// directory lands) — same reasoning as Breadcrumb above. root_page_id is
 	// re-read fresh at the top of every findRecord() walk, never trusted
@@ -128,6 +130,7 @@ private:
 	uint32_t key_col_idx_;
     //pagewriter
     //pagereader
+	std::shared_ptr<BufferPoolManager> bpm_; 
 };
 
 /*

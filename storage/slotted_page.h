@@ -103,59 +103,71 @@ struct Slot{
 	uint16_t size; 
 };
 
-class SlottedPage {
+class SlottedPageView{ 
 public:
-    explicit SlottedPage(char* data);
-    void init(page_id_t page_id, SlottedPageType page_type);
-    std::optional<slot_id_t> insertRecord(const char* record, uint16_t length);
-    std::optional<slot_id_t> insertRecordAt(slot_id_t logical_pos, const char* record, uint16_t length);
-    bool deleteRecord(slot_id_t slot_id);
+    explicit SlottedPageView(const char* data_): data_(data_) {};
     std::pair<const char*, uint16_t> getRecord(slot_id_t slot_id) const;
-    bool updateRecord(slot_id_t slot_id, const char* record, uint16_t length);
-    void compactify();
     uint16_t getFreeSpace() const;
     uint16_t getTotalFreeSpace() const;
     uint16_t getSlotCount() const;
     SlottedPageType getPageType() const;
     page_id_t getRightSibling() const; 
     page_id_t getLeftSibling() const;
-    void setLeftSibling(page_id_t left_sibling);
-    void setRightSibling(page_id_t right_sibling);
-private:
-    char* data_;  // points into Page::data_[] — not owned here
-	
+protected:
+	const char* data() const { return data_; }
 	// Internal helper to get a pointer to the header bytes
-    inline const SlottedPageHeader* GetHeader() const {
-    	return reinterpret_cast<SlottedPageHeader*>(data_);
-    }
-	inline SlottedPageHeader* GetHeader() {
-        return reinterpret_cast<SlottedPageHeader*>(data_);
+    inline const SlottedPageHeader* GetHeader() const { 
+    	return reinterpret_cast<const SlottedPageHeader*>(data_);
     }
 	//THE BELOW POINTER HAS TO BE CONST BECAUSE HOW ELSE TO GUARANTEE THAT PAGE IS NOT BEING MODIFIED?
-	inline std::optional<const Slot*> GetSlot(slot_id_t slot_id) const {
+	inline std::optional<const Slot> GetSlot(slot_id_t slot_id) const {
 		const SlottedPageHeader* header = GetHeader(); 
 		if(slot_id >= header->max_slot_id) return std::nullopt; 
 		uint16_t slot_offset = sizeof(SlottedPageHeader) + sizeof(Slot) * slot_id; 
-		Slot* slot = reinterpret_cast<Slot*>(data_ + slot_offset);
-		cout << "Fetched slot as: " << slot << " with attributes... (offset=" << slot->offset << ",size=" << slot->size << '\n';
+		const Slot slot = *reinterpret_cast<const Slot*>(data_ + slot_offset);
+		cout << "Fetched slot with attributes... (offset=" << slot.offset << ",size=" << slot.size << '\n';
 		return slot; 
 	}
-	inline std::optional<Slot*> GetSlot(slot_id_t slot_id) {
-		SlottedPageHeader* header = GetHeader(); 
-		if(slot_id >= header->max_slot_id) return std::nullopt; 
-		uint16_t slot_offset = sizeof(SlottedPageHeader) + sizeof(Slot) * slot_id; 
-		Slot* slot = reinterpret_cast<Slot*>(data_ + slot_offset);
-		return slot; 
-	}
+	
 	bool canInsertContigious(uint16_t length, bool needs_new_slot) const; 
 	uint16_t find_first_free_slot_id() const{
 		const SlottedPageHeader* header = GetHeader(); 
 		for(uint16_t i = 0;i < header->max_slot_id; i++){
-			const Slot* slot = GetSlot(i).value_or(nullptr); 
-			assert(slot != nullptr); 
-			if(slot->offset == 0) return i; 
+			std::optional<const Slot> slot = GetSlot(i);
+			assert(slot != std::nullopt); 
+			if(slot.value().offset == 0) return i; 
 		}
 		return header->max_slot_id;
+	}
+private:
+    const char* data_;  // points into Page::data_[] — not owned here
+};
+
+
+class SlottedPage: public SlottedPageView {
+public:
+	explicit SlottedPage(char* data): SlottedPageView(data) {};
+    void init(page_id_t page_id, SlottedPageType page_type);
+    std::optional<slot_id_t> insertRecord(const char* record, uint16_t length);
+    std::optional<slot_id_t> insertRecordAt(slot_id_t logical_pos, const char* record, uint16_t length);
+    bool deleteRecord(slot_id_t slot_id);
+	bool updateRecord(slot_id_t slot_id, const char* record, uint16_t length);
+    void compactify();
+	void setLeftSibling(page_id_t left_sibling);
+    void setRightSibling(page_id_t right_sibling);
+private:
+	// Internal helper to get a pointer to the header bytes
+	char* mutableData(){ return const_cast<char*>(data()); }
+	inline SlottedPageHeader* GetMutableHeader() {
+        return reinterpret_cast<SlottedPageHeader*>(mutableData());
+    }
+	//THE BELOW POINTER HAS TO BE CONST BECAUSE HOW ELSE TO GUARANTEE THAT PAGE IS NOT BEING MODIFIED?
+	inline std::optional<Slot> GetSlot(slot_id_t slot_id) {
+		SlottedPageHeader* header = GetMutableHeader(); 
+		if(slot_id >= header->max_slot_id) return std::nullopt; 
+		uint16_t slot_offset = sizeof(SlottedPageHeader) + sizeof(Slot) * slot_id; 
+		Slot slot = *reinterpret_cast<Slot*>(mutableData() + slot_offset);
+		return slot; 
 	}
 };
 

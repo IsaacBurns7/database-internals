@@ -290,14 +290,12 @@ FindRecordMetadata BPlusTree::findRecordLinear(Key target){
 FindRecordMetadata BPlusTree::findRecord(Key target){
     FindRecordMetadata ret{};
     BTStack bt_stack{};
-	char* current_page_data = new char[PAGE_SIZE];
-	disk_manager_->readPage(root_page_id, current_page_data);
 	page_id_t current_page_id = root_page_id;
-
+	ReadPageGuard rpg = bpm_->ReadPage(root_page_id, AccessType::Lookup);
+	const char*  current_page_data = rpg.GetData();
 	while (true) {
-		SlottedPage current_page(current_page_data);
-		if (current_page.getPageType() == SlottedPageType::LEAF_PAGE) break;
-        
+		const SlottedPageHeader* current_page_header = reinterpret_cast<const SlottedPageHeader*>(current_page_data);
+		if (current_page_header.page_type == SlottedPageType::LEAF_PAGE) break;
         //internal node layout
             //slot 2*j holds key j, slot 2*j+1 holds child page_id, where all keys in child >= key j
         //binary search
@@ -324,7 +322,8 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
 		std::memcpy(&child_page_id, page_bytes, sizeof(page_id_t));
         bt_stack.push_back({current_page_id, page_slot});
 
-		disk_manager_->readPage(child_page_id, current_page_data);
+		//disk_manager_->readPage(child_page_id, current_page_data);
+		std::optional<ReadPageGuard> rpg = bpm_->CheckedReadPage(child_page_id, AccessType::Lookup); _
         current_page_id = child_page_id;
 
     }
