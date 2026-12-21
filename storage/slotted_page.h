@@ -119,12 +119,16 @@ protected:
     inline const SlottedPageHeader* GetHeader() const { 
     	return reinterpret_cast<const SlottedPageHeader*>(data_);
     }
-	//THE BELOW POINTER HAS TO BE CONST BECAUSE HOW ELSE TO GUARANTEE THAT PAGE IS NOT BEING MODIFIED?
-	inline std::optional<const Slot> GetSlot(slot_id_t slot_id) const {
+	// Returns a COPY of the slot, never a pointer: insertRecordAt() and
+	// compactify() memmove the Slot[] array, so a Slot* held across either
+	// would silently point at a different slot. To write a slot, use
+	// SlottedPage::SetSlot().
+	inline std::optional<Slot> GetSlot(slot_id_t slot_id) const {
 		const SlottedPageHeader* header = GetHeader(); 
 		if(slot_id >= header->max_slot_id) return std::nullopt; 
 		uint16_t slot_offset = sizeof(SlottedPageHeader) + sizeof(Slot) * slot_id; 
-		const Slot slot = *reinterpret_cast<const Slot*>(data_ + slot_offset);
+		Slot slot;
+		std::memcpy(&slot, data_ + slot_offset, sizeof(Slot));
 		cout << "Fetched slot with attributes... (offset=" << slot.offset << ",size=" << slot.size << '\n';
 		return slot; 
 	}
@@ -133,7 +137,7 @@ protected:
 	uint16_t find_first_free_slot_id() const{
 		const SlottedPageHeader* header = GetHeader(); 
 		for(uint16_t i = 0;i < header->max_slot_id; i++){
-			std::optional<const Slot> slot = GetSlot(i);
+			std::optional<Slot> slot = GetSlot(i);
 			assert(slot != std::nullopt); 
 			if(slot.value().offset == 0) return i; 
 		}
@@ -161,13 +165,14 @@ private:
 	inline SlottedPageHeader* GetMutableHeader() {
         return reinterpret_cast<SlottedPageHeader*>(mutableData());
     }
-	//THE BELOW POINTER HAS TO BE CONST BECAUSE HOW ELSE TO GUARANTEE THAT PAGE IS NOT BEING MODIFIED?
-	inline std::optional<Slot> GetSlot(slot_id_t slot_id) {
+	// Overwrites slot `slot_id` with `new_slot`. Counterpart to GetSlot():
+	// read a copy, modify it, write it back. Returns false if out of range.
+	inline bool SetSlot(slot_id_t slot_id, Slot new_slot){ 
 		SlottedPageHeader* header = GetMutableHeader(); 
-		if(slot_id >= header->max_slot_id) return std::nullopt; 
+		if(slot_id >= header->max_slot_id) return false; 
 		uint16_t slot_offset = sizeof(SlottedPageHeader) + sizeof(Slot) * slot_id; 
-		Slot slot = *reinterpret_cast<Slot*>(mutableData() + slot_offset);
-		return slot; 
+		std::memcpy(mutableData() + slot_offset, &new_slot, sizeof(Slot));
+		return true;
 	}
 };
 

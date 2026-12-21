@@ -63,9 +63,9 @@ void SlottedPage::init(page_id_t assigned_id, SlottedPageType type) {
     header.left_sibling = INVALID_PAGE_ID; 
     header.right_sibling = INVALID_PAGE_ID;
 	//header goes into data_
-	std::memcpy(mutableData(), &header, sizeof(SlottedPageHeader)); 
+	std::memcpy(this->mutableData(), &header, sizeof(SlottedPageHeader)); 
 	//rest of data_ zeroed out
-	std::memset(mutableData() + sizeof(SlottedPageHeader), 0, PAGE_SIZE - sizeof(SlottedPageHeader));
+	std::memset(this->mutableData() + sizeof(SlottedPageHeader), 0, PAGE_SIZE - sizeof(SlottedPageHeader));
 }
 
 /*
@@ -88,13 +88,12 @@ std::optional<slot_id_t> SlottedPage::insertRecord(const char* record, uint16_t 
 	//insert record 
 	header->free_space_ptr -= length; 
 	uint16_t new_offset = header->free_space_ptr; 
-	std::memcpy(mutableData() + new_offset, record, length); 
+	std::memcpy(this->mutableData() + new_offset, record, length); 
 	//modify slot in-place
 	if(needs_new_slot) header->max_slot_id++; 
-	std::optional<Slot> slot = GetSlot(first_free_slot_id); 
-	if(slot == std::nullopt) return std::nullopt;
-	slot.value().offset = new_offset; 
-	slot.value().size = length; 
+	bool written = SetSlot(first_free_slot_id, Slot{new_offset, length});
+	assert(written); //in range: either reused an existing slot or max_slot_id just grew past it
+	(void)written;
 	return first_free_slot_id; 
 }
 
@@ -129,7 +128,7 @@ std::optional<slot_id_t> SlottedPage::insertRecord(const char* record, uint16_t 
  */
 std::optional<slot_id_t> SlottedPage::insertRecordAt(slot_id_t logical_pos, const char* record, uint16_t length){
 	if(length == 0) return std::nullopt;
-	SlottedPageHeader* header = GetHeader();
+	SlottedPageHeader* header = GetMutableHeader();
 	if(logical_pos > header->max_slot_id) return std::nullopt;
 
 	uint16_t space_needed = length + sizeof(Slot); //always a brand-new slot, never reused
@@ -138,7 +137,7 @@ std::optional<slot_id_t> SlottedPage::insertRecordAt(slot_id_t logical_pos, cons
 	if(!canInsertContigious(length, /*needs_new_slot=*/true)){
 		slot_id_t live_before = 0;
 		for(slot_id_t i = 0; i < logical_pos; i++){
-			const Slot* s = GetSlot(i).value_or(nullptr);
+			std::optional<Slot> s = GetSlot(i);
 			if(s && s->offset != 0) live_before++;
 		}
 		compactify();
@@ -148,210 +147,154 @@ std::optional<slot_id_t> SlottedPage::insertRecordAt(slot_id_t logical_pos, cons
 	//insert record into the heap (identical to insertRecord)
 	header->free_space_ptr -= length;
 	uint16_t new_offset = header->free_space_ptr;
-	std::memcpy(data_ + new_offset, record, length);
+	std::memcpy(this->mutableData() + new_offset, record, length);
 
 	//open a gap at logical_pos by shifting every later slot up by one
 	uint16_t num_to_shift = header->max_slot_id - logical_pos;
-	char* shift_start = data_ + sizeof(SlottedPageHeader) + sizeof(Slot) * logical_pos;
+	char* shift_start = this->mutableData() + sizeof(SlottedPageHeader) + sizeof(Slot) * logical_pos;
 	std::memmove(shift_start + sizeof(Slot), shift_start, num_to_shift * sizeof(Slot));
 	header->max_slot_id++;
 
-	Slot* new_slot = GetSlot(logical_pos).value_or(nullptr); //now in range: max_slot_id just grew past logical_pos
-	assert(new_slot != nullptr);
-	new_slot->offset = new_offset;
-	new_slot->size = length;
+	bool written = SetSlot(logical_pos, Slot{new_offset, length});
+	assert(written); //in range: max_slot_id just grew past logical_pos
+	(void)written;
 
 	return logical_pos;
 }
 
-    /*
-     * Marks slot `slot_id` as deleted by setting Slot.length = 0 (tombstone).
-     * The bytes in the heap are not zeroed. Free space does not increase until
-     * compactify() reclaims the gap.
-     * Returns false if slot_id is out of range or already deleted.
-     * After a successful delete, caller must mark the Page dirty.
-     */
+/*
+ * Marks slot `slot_id` as deleted by setting Slot.length = 0 (tombstone).
+ * The bytes in the heap are not zeroed. Free space does not increase until
+ * compactify() reclaims the gap.
+ * Returns false if slot_id is out of range or already deleted.
+ * After a successful delete, caller must mark the Page dirty.
+ */
  bool SlottedPage::deleteRecord(slot_id_t slot_id){
-	SlottedPageHeader* header = GetHeader();
-	Slot* slot_ptr = GetSlot(slot_id).value_or(nullptr); 
-	if(!slot_ptr || slot_ptr->offset == 0) return false; //no record exists here 
-	slot_ptr->offset = 0;
-	return true; 
+	std::optional<Slot> slot = GetSlot(slot_id);
+	if(!slot.has_value() || slot->offset == 0) return false; //no record exists here 
+	slot->offset = 0; //tombstone; size is kept so getTotalFreeSpace() can count the reclaimable bytes
+	return SetSlot(slot_id, *slot);
  }
 
-    /*
-     * Returns a span (pointer + length) into data[] for the record at `slot_id`.
-     * The span is valid until the next insertRecord() or compactify() call —
-     * both can shift record positions. Callers that need the data beyond that
-     * must copy it out.
-     * Returns an empty span if slot_id is out of range or deleted.
-     */
 /*
- * two options: if GetSlot() returns nullopt, propagate, OR just return an empty span. I'm lazy so I go with empty span, but 
+ * Returns a span (pointer + length) into data[] for the record at `slot_id`.
+ * Returns an empty span if slot_id is out of range or deleted.
  */
-std::pair<const char*, uint16_t> SlottedPage::getRecord(slot_id_t slot_id) const{
-	auto slot = GetSlot(slot_id).value_or(nullptr);
-	if(!slot || slot->offset == 0) return {nullptr, 0};
-	return { data_ + slot->offset, slot->size };
+std::pair<const char*, uint16_t> SlottedPageView::getRecord(slot_id_t slot_id) const{
+	std::optional<Slot> slot = GetSlot(slot_id); 
+	if(!slot.has_value() || slot->offset == 0) return {nullptr, 0};
+	return { this->data() + slot->offset, slot->size };
 }
 
-    /*
-     * Overwrites the record at `slot_id` with `length` bytes from `record`.
-     * Only valid if new length == old length (same-size update, no movement).
-     * For different-size updates, the caller must deleteRecord + insertRecord.
-     * Returns false if slot_id is invalid, deleted, or lengths differ.
-     * After success, caller must mark the Page dirty.
-     */
+/*
+ * Overwrites the record at `slot_id` with `length` bytes from `record`.
+ * Returns false if slot_id is invalid, deleted, or lengths differ.
+ * After success, caller must mark the Page dirty.
+ * For different-size updates, the caller must deleteRecord + insertRecord.
+*/
 bool SlottedPage::updateRecord(slot_id_t slot_id, const char* record, uint16_t length){
-	Slot* slot = GetSlot(slot_id).value_or(nullptr);
-	if(!slot) return false; 
-	//slot sizes must match (im lazy) 
+	std::optional<Slot> slot = GetSlot(slot_id);
+	if(!slot || slot->offset == 0) return false; 
 	if(slot->size != length) return false; 
-	memcpy(data_ + slot->offset, record, length); 
+	memcpy(this->mutableData() + slot->offset, record, length); 
 	return true; 
 }	
 
-    /*
-     * Defragments the record heap in-place: scans all live slots, packs their
-     * records contiguously at the end of the page, updates slot offsets to
-     * match new positions, resets free_space_ptr.
-     *
-     * Also drops dead (tombstoned) entries from the Slot[] array itself,
-     * shrinking max_slot_id to the live count — this used to be considered
-     * unsafe ("would require changing all the references in our B+Tree"),
-     * but BPlusTree never actually holds a slot_id across calls: every
-     * operation re-derives its position fresh via findRecord() rather than
-     * caching a (page_id, slot_id) handle. Without this step, max_slot_id —
-     * and the array's footprint in the page — only ever grows under
-     * insert/delete churn, since insertRecordAt() never reuses a tombstoned
-     * array position (see analysis.md Appendix 1). Relative order of live
-     * slots is preserved, so this cannot disturb key order.
-     *
-     * Should be called when getFreeSpace() < needed but getTotalFreeSpace()
-     * (including fragmented gaps) >= needed.
-     * After calling this, any previously obtained getRecord() spans, AND any
-     * previously computed slot_id/logical position into this page, are
-     * stale — see insertRecordAt()'s internal handling of this for its own
-     * compaction fallback.
-     */
+/*
+ * Defragments the record heap in-place, updating slot offsets along the way. 
+ * Also drops dead (tombstoned) entries from the Slot[] array itself,
+ * shrinking max_slot_id to the live count.
+ * Invalidates all previous slot ids and offsets.
+ */
 void SlottedPage::compactify(){
-	//sort by offset descending
-	SlottedPageHeader* header = GetHeader();
-	std::vector<Slot*> live_slots;
-	for(uint16_t i = 0;i < header->max_slot_id;i++){
-		Slot* slot = GetSlot(i).value_or(nullptr);
-		if(slot && slot->offset != 0){
-			live_slots.push_back(slot);
-		}
+	SlottedPageHeader* header = GetMutableHeader();
+
+	// collapse dead slots in place, preserving key order
+	uint16_t live_count = 0;
+	// live_count <= i always, so SetSlot(live_count) is in range and never overwrites an unread slot
+	for(uint16_t i = 0; i < header->max_slot_id; i++){
+		Slot slot = GetSlot(i).value();
+		if(slot.offset == 0) continue;
+		if(live_count != i) SetSlot(live_count, slot);
+		live_count++;
 	}
-	std::sort(live_slots.begin(), live_slots.end(),
-		[](Slot* a, Slot* b){
-			return a->offset > b->offset;
-		}
+	header->max_slot_id = live_count;
+
+	// pack records toward end of page; descending offset so a move never clobbers an unmoved record.
+	// sorts slot ids rather than Slot*, then writes each moved slot back with SetSlot
+	std::vector<slot_id_t> order(live_count);
+	for(uint16_t i = 0; i < live_count; i++) order[i] = i;
+	std::sort(order.begin(), order.end(),
+		[this](slot_id_t a, slot_id_t b){ return GetSlot(a)->offset > GetSlot(b)->offset; }
 	);
 
-	//compactify records
-	uint16_t current_free_ptr = PAGE_SIZE;
-	for(Slot* slot : live_slots){
-		current_free_ptr -= slot->size;
-		if(slot->offset != current_free_ptr){
-			memmove(data_ + current_free_ptr, data_ + slot->offset, slot->size);
-			slot->offset = current_free_ptr;
+	uint16_t free_ptr = PAGE_SIZE;
+	for(slot_id_t id : order){
+		Slot slot = GetSlot(id).value();
+		free_ptr -= slot.size;
+		if(slot.offset != free_ptr){
+			memmove(this->mutableData() + free_ptr, this->data() + slot.offset, slot.size);
+			slot.offset = free_ptr;
+			SetSlot(id, slot);
 		}
 	}
-	header->free_space_ptr = current_free_ptr;
-
-	//drop dead entries from the Slot[] array, preserving live relative order
-	//(a stable in-place filter — write_idx never runs ahead of read_idx)
-	uint16_t write_idx = 0;
-	for(uint16_t read_idx = 0; read_idx < header->max_slot_id; read_idx++){
-		Slot* read_slot = GetSlot(read_idx).value_or(nullptr);
-		if(read_slot && read_slot->offset != 0){
-			if(write_idx != read_idx){
-				Slot* write_slot = GetSlot(write_idx).value_or(nullptr);
-				*write_slot = *read_slot;
-			}
-			write_idx++;
-		}
-	}
-	header->max_slot_id = write_idx;
+	header->free_space_ptr = free_ptr;
 }
 
-    /*
-     * Returns the number of bytes in the contiguous free gap between the
-     * end of the slot array and free_space_ptr. This is what is immediately
-     * available for a new insert WITHOUT compaction.
-     * Equation: free_space_ptr - (sizeof(Header) + slot_count * sizeof(Slot))
-     */
-uint16_t SlottedPage::getFreeSpace() const {
+//Returns total free bytes from gap between heap and stack 
+uint16_t SlottedPageView::getFreeSpace() const {
 	const SlottedPageHeader* header = GetHeader();
 	int32_t space = header->free_space_ptr - (sizeof(SlottedPageHeader) + sizeof(Slot) * header->max_slot_id); 
 	return space;
 }
 
-    /*
-     * Returns total reclaimable free bytes: contiguous free space, plus the
-     * heap bytes AND the Slot[] array entry of every deleted (tombstoned)
-     * slot — compactify() now reclaims both (see compactify()), not just
-     * the heap bytes, so both must count here for this to correctly predict
-     * whether compaction will free enough room. If this is >= the needed
-     * size but getFreeSpace() is not, compactify() will help.
-     */
-uint16_t SlottedPage::getTotalFreeSpace() const {
+//Returns getFreeSpace() + bytes recoverable from tombstoned slots 
+uint16_t SlottedPageView::getTotalFreeSpace() const {
 	const SlottedPageHeader* header = GetHeader();
 	//start with gap in the middle
 	int32_t space = header->free_space_ptr - (sizeof(SlottedPageHeader) + sizeof(Slot) * header->max_slot_id);
-	//add back space from dead slots - tombstones: their heap bytes plus the
-	//Slot[] array entry itself
+	//add back space from tombstones
 	for(uint16_t i = 0;i < header->max_slot_id;i++){
 		auto slot = GetSlot(i);
-		if(slot && (*slot)->offset == 0){
-			space += (*slot)->size;
+		if(slot && slot->offset == 0){
+			space += slot->size;
 			space += sizeof(Slot);
 		}
 	}
 	return (space < 0) ? 0 : static_cast<uint16_t>(space);
 };
 
-bool SlottedPage::canInsertContigious(uint16_t length, bool needs_new_slot) const {
+bool SlottedPageView::canInsertContigious(uint16_t length, bool needs_new_slot) const {
 	uint16_t slot_growth = needs_new_slot ? sizeof(Slot) : 0;
 	uint16_t current_gap = getFreeSpace(); 
 	return current_gap >= (length + slot_growth);
 }
 
-    /*
-     * Returns the number of slot entries (live + deleted). The last valid
-     * slot_id is getSlotCount() - 1. Does NOT count only live records.
-     */
-uint16_t SlottedPage::getSlotCount() const{
+uint16_t SlottedPageView::getSlotCount() const{
 	const SlottedPageHeader* header = GetHeader(); 
 	return header->max_slot_id;
 }
 
-    /*
-     * Returns the SlottedPageType stored in the header. Used by upper layers
-     * to distinguish leaf pages, internal pages, overflow pages, etc.
-     */
-SlottedPageType SlottedPage::getPageType() const {
+SlottedPageType SlottedPageView::getPageType() const {
 	const SlottedPageHeader* header = GetHeader();
 	return header->page_type;
 }
 
-page_id_t SlottedPage::getRightSibling() const {
+page_id_t SlottedPageView::getRightSibling() const {
     const SlottedPageHeader* header = GetHeader();
 	return header->right_sibling;
 }
 
-page_id_t SlottedPage::getLeftSibling() const {
+page_id_t SlottedPageView::getLeftSibling() const {
     const SlottedPageHeader* header = GetHeader();
 	return header->left_sibling;
 }
 
 void SlottedPage::setLeftSibling(page_id_t left_sibling){
-    SlottedPageHeader *header = GetHeader();
+    SlottedPageHeader* header = GetMutableHeader();
     header->left_sibling = left_sibling;
 }
 void SlottedPage::setRightSibling(page_id_t right_sibling){
-    SlottedPageHeader *header = GetHeader();
+    SlottedPageHeader* header = GetMutableHeader();
     header->right_sibling = right_sibling;
 }
