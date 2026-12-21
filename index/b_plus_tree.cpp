@@ -2,6 +2,7 @@
 #include "storage/slotted_page.h"
 #include "type/schema.h"
 
+#include <cassert>
 #include <cstring>
 
 /*
@@ -46,6 +47,13 @@ sequentially with no fixed/variable split yet, and no null bitmap prefix).
 Key BPlusTree::extractKey(const uint8_t *record, uint16_t len) const {
 	if (record == nullptr || len == 0) {
 		return Key::FromBytes(key_type_id_, key_width_, reinterpret_cast<const uint8_t *>(""), 0);
+	}
+
+	// TODO: Tuple::Serialize() must write columns with a fixed/variable split,
+	// and a null bitmap. Until then GetOffset() is wrong whenever a
+	// variable-length column precedes the key column, so refuse that layout.
+	for (uint32_t i = 0; i < key_col_idx_; ++i) {
+		if (schema_->GetColumn(i).IsVariableLength()) assert(false);
 	}
 
 	const uint32_t key_offset = schema_->GetColumn(key_col_idx_).GetOffset();
