@@ -112,6 +112,7 @@ target_link_libraries(index_tests
   gtest_main
   index_logic
   storage_logic
+  buffer_logic
   type_logic
 )
 

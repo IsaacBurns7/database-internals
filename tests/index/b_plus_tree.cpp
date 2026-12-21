@@ -123,11 +123,10 @@ TEST_F(BPlusTreeTest, FindRecordSkipsTombstoneDuringLeafBinarySearch) {
     // {10 at slot 0, 30 at slot 2} — slot 1 no longer has a key at all, so
     // every target's answer must be one of those two live slots, never the
     // tombstone itself.
-    std::vector<char> buf(PAGE_SIZE, 0);
-    dm_->readPage(leaf, buf.data());
+    auto buf = ReadPage(leaf);
     SlottedPage page(buf.data());
     ASSERT_TRUE(page.deleteRecord(1));
-    dm_->writePage(leaf, buf.data());
+    WritePage(leaf, buf);
 
     BPlusTree tree = MakeTree(leaf);
 

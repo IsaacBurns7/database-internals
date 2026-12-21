@@ -15,7 +15,7 @@ protected:
     // can derive split math (pivot index, etc.) from entries.size() instead
     // of hardcoding a page-capacity-dependent count.
     auto BuildFullInternalPage() -> std::pair<page_id_t, std::vector<std::pair<int64_t, page_id_t>>> {
-        page_id_t page_id = dm_->allocatePage();
+        page_id_t page_id = bpm_->NewPage();
         std::vector<char> buf(PAGE_SIZE, 0);
         SlottedPage page(buf.data());
         page.init(page_id, SlottedPageType::INTERNAL_PAGE);
@@ -31,7 +31,7 @@ protected:
             key += 10;
             child += 1;
         }
-        dm_->writePage(page_id, buf.data());
+        WritePage(page_id, buf);
         return {page_id, entries};
     }
 };
@@ -124,7 +124,7 @@ TEST_F(BPlusTreeSplitTest, SplitChildWalksPivotForwardPastTombstoneAtMidpoint) {
         auto buf = ReadPage(leaf);
         SlottedPage page(buf.data());
         ASSERT_TRUE(page.deleteRecord(3));  // tombstone key 40, exactly at slot_count/2
-        dm_->writePage(leaf, buf.data());
+        WritePage(leaf, buf);
     }
     BPlusTree tree = MakeTree(leaf);
 
@@ -154,20 +154,20 @@ TEST_F(BPlusTreeSplitTest, SplitChildRelinksExistingRightNeighborsLeftSibling) {
         auto buf = ReadPage(left_neighbor);
         SlottedPage p(buf.data());
         p.setRightSibling(splitting);
-        dm_->writePage(left_neighbor, buf.data());
+        WritePage(left_neighbor, buf);
     }
     {
         auto buf = ReadPage(splitting);
         SlottedPage p(buf.data());
         p.setLeftSibling(left_neighbor);
         p.setRightSibling(right_neighbor);
-        dm_->writePage(splitting, buf.data());
+        WritePage(splitting, buf);
     }
     {
         auto buf = ReadPage(right_neighbor);
         SlottedPage p(buf.data());
         p.setLeftSibling(splitting);
-        dm_->writePage(right_neighbor, buf.data());
+        WritePage(right_neighbor, buf);
     }
     BPlusTree tree = MakeTree(splitting);
 

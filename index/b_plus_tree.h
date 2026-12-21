@@ -74,7 +74,7 @@ public:
 	          uint32_t key_col_idx, TypeId key_type_id = TypeId::NUMERIC, uint8_t key_width = 8)
 	    : root_page_id(root_page_id), key_type_id_(key_type_id),
 	      key_width_(key_width), schema_(schema), key_col_idx_(key_col_idx) {}
-	bool init(std::shared_ptr<BufferPoolManager> bpm){ this->bpm_ = bpm; }
+	void init(std::shared_ptr<BufferPoolManager> bpm){ this->bpm_ = bpm; }
 	bool insert(uint8_t* record, uint16_t len);
 	bool remove(Key key);
 	std::pair<uint8_t*, uint16_t> get(Key target);

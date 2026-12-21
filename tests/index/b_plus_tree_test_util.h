@@ -14,6 +14,7 @@
 #include <cstring>
 #include <vector>
 
+#include "buffer/buffer_pool_manager.h"
 #include "index/b_plus_tree.h"
 #include "storage/disk_manager.h"
 #include "storage/slotted_page.h"
@@ -69,6 +70,7 @@ protected:
     void SetUp() override {
         std::remove(db_name.c_str());
         dm_ = new DiskManager(db_name);
+        bpm_ = std::make_shared<BufferPoolManager>(kPoolFrames, dm_);
         schema_ = new Schema({
             Column("id", TypeId::NUMERIC, 8, 0),
             Column("value", TypeId::NUMERIC, 8, 8),
@@ -76,43 +78,44 @@ protected:
     }
 
     void TearDown() override {
+        bpm_.reset();  // before dm_: its disk scheduler thread uses dm_
         delete dm_;
         delete schema_;
         std::remove(db_name.c_str());
     }
 
-    // Builds a BPlusTree over root_page_id using this fixture's DiskManager/schema.
+    // Builds a BPlusTree over root_page_id using this fixture's BPM/schema.
     auto MakeTree(page_id_t root_page_id, uint32_t key_col_idx = 0) -> BPlusTree {
-        return BPlusTree(dm_, root_page_id, schema_, key_col_idx);
+        BPlusTree tree(root_page_id, schema_, key_col_idx);
+        tree.init(bpm_);
+        return tree;
     }
 
     // Allocates a fresh leaf page and populates it with (id, value) records in
     // ascending id order (append == sorted position on an empty page).
     auto BuildLeafPage(const std::vector<std::pair<int64_t, int64_t>>& records) -> page_id_t {
-        page_id_t page_id = dm_->allocatePage();
-        std::vector<char> buf(PAGE_SIZE, 0);
-        SlottedPage page(buf.data());
+        page_id_t page_id = bpm_->NewPage();
+        WritePageGuard guard = bpm_->WritePage(page_id);
+        SlottedPage page(guard.GetDataMut());
         page.init(page_id, SlottedPageType::LEAF_PAGE);
         for (const auto& [id, value] : records) {
             auto rec = MakeRecord(id, value);
             page.insertRecord(reinterpret_cast<const char*>(rec.data()), static_cast<uint16_t>(rec.size()));
         }
-        dm_->writePage(page_id, buf.data());
         return page_id;
     }
 
     // Allocates a fresh internal page laid out as (key, child_page_id) pairs
     // at slots (2j, 2j+1) — same layout findRecord()'s internal search expects.
     auto BuildInternalPage(const std::vector<std::pair<int64_t, page_id_t>>& entries) -> page_id_t {
-        page_id_t page_id = dm_->allocatePage();
-        std::vector<char> buf(PAGE_SIZE, 0);
-        SlottedPage page(buf.data());
+        page_id_t page_id = bpm_->NewPage();
+        WritePageGuard guard = bpm_->WritePage(page_id);
+        SlottedPage page(guard.GetDataMut());
         page.init(page_id, SlottedPageType::INTERNAL_PAGE);
         for (const auto& [key, child] : entries) {
             page.insertRecord(reinterpret_cast<const char*>(&key), sizeof(key));
             page.insertRecord(reinterpret_cast<const char*>(&child), sizeof(child));
         }
-        dm_->writePage(page_id, buf.data());
         return page_id;
     }
 
@@ -120,12 +123,18 @@ protected:
         return Key::FromBytes(TypeId::NUMERIC, 8, reinterpret_cast<const uint8_t*>(&value), 8);
     }
 
-    // Reads page_id's current on-disk contents into a fresh buffer, for
-    // post-mutation inspection via SlottedPage.
+    // Copies page_id's current contents (through the BPM, so unflushed
+    // writes are visible) into a fresh buffer for inspection via SlottedPage.
     auto ReadPage(page_id_t page_id) -> std::vector<char> {
-        std::vector<char> buf(PAGE_SIZE, 0);
-        dm_->readPage(page_id, buf.data());
-        return buf;
+        ReadPageGuard guard = bpm_->ReadPage(page_id);
+        return std::vector<char>(guard.GetData(), guard.GetData() + PAGE_SIZE);
+    }
+
+    // Overwrites page_id with buf through the BPM. Pairs with ReadPage() for
+    // hand-editing a page (tombstones, sibling links) before a test runs.
+    void WritePage(page_id_t page_id, const std::vector<char>& buf) {
+        WritePageGuard guard = bpm_->WritePage(page_id);
+        std::memcpy(guard.GetDataMut(), buf.data(), PAGE_SIZE);
     }
 
     // Internal-node slots hold a raw key with no leaf/tuple framing —
@@ -146,6 +155,9 @@ protected:
         return value;
     }
 
+    // Larger than POOL_SIZE so tests exercise the tree, not eviction.
+    static constexpr size_t kPoolFrames = 64;
     DiskManager* dm_;
+    std::shared_ptr<BufferPoolManager> bpm_;
     Schema* schema_;
 };
