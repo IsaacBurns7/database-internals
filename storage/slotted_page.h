@@ -91,6 +91,11 @@ public:
     std::optional<slot_id_t> insertRecord(const char* record, uint16_t length);
     std::optional<slot_id_t> insertRecordAt(slot_id_t logical_pos, const char* record, uint16_t length);
     bool deleteRecord(slot_id_t slot_id);
+	// Internal pages only: tombstones key slot 2j and child slot 2j+1.
+	// Caller must compactify() before the page is visible to readers.
+	bool deletePair(slot_id_t pair_idx);
+	// TODO: deletePairs(first, last) — tombstone pairs [first, last) in one
+	// call, for bulk removal like splitInternal's right half.
 	bool updateRecord(slot_id_t slot_id, const char* record, uint16_t length);
     void compactify();
 	void setLeftSibling(page_id_t left_sibling);

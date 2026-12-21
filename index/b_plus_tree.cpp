@@ -77,8 +77,7 @@ Key BPlusTree::extractKey(const uint8_t *record, uint16_t len) const {
 	return Key::FromBytes(key_type_id_, key_width_, key_start, key_len);
 }
 
-//wait what about dead/live slots in the slottedpage?
-    //dead slots shouldn't exist in internal nodes... ?
+//internal nodes never hold dead slots: deletion is deletePair() + compactify()
 //oh shoot i forgot about the btstack...
 
 //returns first leaf slot where key >= target
@@ -104,6 +103,7 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
 		while (lo < hi) {
 			slot_id_t mid = static_cast<slot_id_t>(lo + (hi - lo) / 2);
 			auto [bytes, len] = current_page_data.getRecord(static_cast<slot_id_t>(mid * 2));
+			assert(len != 0 && "dead key slot in internal node");
 			Key key = extractKey(reinterpret_cast<const uint8_t*>(bytes), len);
 			if (key.Compare(target) <= 0) lo = static_cast<slot_id_t>(mid + 1);
 			else hi = mid;
@@ -115,6 +115,7 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
 		slot_id_t page_slot = static_cast<slot_id_t>(floor_idx * 2 + 1);
 
 		auto [page_bytes, page_len] = current_page_data.getRecord(page_slot);
+		assert(page_len != 0 && "dead child slot in internal node");
 		page_id_t child_page_id;
 		std::memcpy(&child_page_id, page_bytes, sizeof(page_id_t));
         bt_stack.push_back({current_page_id, page_slot});
@@ -167,32 +168,32 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
 bool BPlusTree::insert(uint8_t* record, uint16_t len){
 	Key key = extractKey(record, len);
 	FindRecordMetadata find_record_metadata = findRecord(key);
-    char* page_data = new char[PAGE_SIZE];
-    disk_manager_->readPage(find_record_metadata.leaf_page, page_data);
-    SlottedPage leaf(page_data);
-    // insert at the sorted position findRecord() already computed —
-    // find_record_metadata.leaf_slot is lower_bound(key) within this leaf,
-    // which is exactly where this record belongs among its siblings.
-    // insertRecordAt() shifts the Slot[] array to open a gap there,
-    // instead of appending at slot_count like the
-    // old insertRecord() call this replaces.
-    //
-    // No external getFreeSpace()/compactify() pre-check here on purpose:
-    // insertRecordAt() already tries compaction internally (and correctly
-    // re-translates leaf_slot across it — see slotted_page.cpp) before
-    // giving up. Pre-compacting out here would invalidate leaf_slot before
-    // insertRecordAt() ever saw it, since it was computed by findRecord()
-    // against the pre-compaction layout. A nullopt back from insertRecordAt()
-    // means "won't fit even after compaction" — exactly the split case.
-    std::optional<slot_id_t> first_available_slot =
-        leaf.insertRecordAt(find_record_metadata.leaf_slot, (const char*)record, len); //page dirty
+    std::optional<slot_id_t> first_available_slot;
+    {
+        WritePageGuard guard = bpm_->WritePage(find_record_metadata.leaf_page, AccessType::Index);
+        SlottedPage leaf(guard.GetDataMut());
+        // insert at the sorted position findRecord() already computed —
+        // find_record_metadata.leaf_slot is lower_bound(key) within this leaf,
+        // which is exactly where this record belongs among its siblings.
+        // insertRecordAt() shifts the Slot[] array to open a gap there,
+        // instead of appending at slot_count like the
+        // old insertRecord() call this replaces.
+        //
+        // No external getFreeSpace()/compactify() pre-check here on purpose:
+        // insertRecordAt() already tries compaction internally (and correctly
+        // re-translates leaf_slot across it — see slotted_page.cpp) before
+        // giving up. Pre-compacting out here would invalidate leaf_slot before
+        // insertRecordAt() ever saw it, since it was computed by findRecord()
+        // against the pre-compaction layout. A nullopt back from insertRecordAt()
+        // means "won't fit even after compaction" — exactly the split case.
+        first_available_slot =
+            leaf.insertRecordAt(find_record_metadata.leaf_slot, (const char*)record, len);
+    }
+    // guard released above: splitChild() re-latches this leaf via findRecord()
     if(!first_available_slot.has_value()){
         page_id_t new_child = splitChild(find_record_metadata.bt_stack, key); //what does it need key for??
         (void)new_child;
-    } else {
-        disk_manager_->writePage(find_record_metadata.leaf_page, page_data);
     }
-    delete[] page_data;
 	return true; //when would this return false?
 }
 
@@ -200,51 +201,44 @@ bool BPlusTree::insert(uint8_t* record, uint16_t len){
 bool BPlusTree::remove(Key key){
 //this can be a function (internal)
 	FindRecordMetadata find_record_metadata = findRecord(key);
-    char* page_data = new char[PAGE_SIZE];
-    disk_manager_->readPage(find_record_metadata.leaf_page, page_data);
-    SlottedPage leaf(page_data);
+    WritePageGuard guard = bpm_->WritePage(find_record_metadata.leaf_page, AccessType::Index);
 
 //this can be a function (internal)
-    auto [bytes,len] = leaf.getRecord(find_record_metadata.leaf_slot);
+    // read through a view first so a miss doesn't mark the page dirty
+    SlottedPageView view(guard.GetData());
+    auto [bytes,len] = view.getRecord(find_record_metadata.leaf_slot);
     Key found_key = extractKey((const uint8_t*)bytes, len);
     if(key.Compare(found_key)){ //if keys are equal, returns 1, -1 -> coalesces to true
-        delete[] page_data;
         return false;
     }
+    SlottedPage leaf(guard.GetDataMut());
     bool ret = leaf.deleteRecord(find_record_metadata.leaf_slot);
-    if(ret){
-        disk_manager_->writePage(find_record_metadata.leaf_page, page_data);
-    }
     //LATER
         //if this + right sibling (via sibling pointer) can fit in one page, merge
             //not so sure if this is a good idea??
             //PLUS!!!! merge updates ancestral keys via BTStack
-    delete[] page_data;
 	return ret;
 }
 
 //returns record that matches target. Caller owns the returned buffer and
-//must delete[] it — page_data is freed before this function returns, so the
-//record can't be handed back as a pointer aliasing it (unlike the iterator,
-//which keeps its page buffer alive for its whole lifetime).
+//must delete[] it — the page guard is released before this function returns,
+//so the record can't be handed back as a pointer into the frame (unlike the
+//iterator, which keeps its own page copy alive for its whole lifetime).
 std::pair<uint8_t*, uint16_t> BPlusTree::get(Key target){
  //this can be a function (internal)
 	FindRecordMetadata find_record_metadata = findRecord(target);
-    char* page_data = new char[PAGE_SIZE];
-    disk_manager_->readPage(find_record_metadata.leaf_page, page_data);
-    SlottedPage leaf(page_data);
+    ReadPageGuard guard = bpm_->ReadPage(find_record_metadata.leaf_page, AccessType::Lookup);
+    SlottedPageView leaf(guard.GetData());
 
 //this can be a function (internal)
     auto [bytes,len] = leaf.getRecord(find_record_metadata.leaf_slot);
     Key found_key = extractKey((const uint8_t*)bytes, len);
     if(target.Compare(found_key)){ //if keys are equal, returns 1, -1 -> coalesces to true
-        delete[] page_data;
         return {nullptr, 0};
     }
 
     uint8_t* record_copy = new uint8_t[len];
     std::memcpy(record_copy, bytes, len);
-    delete[] page_data;
     return {record_copy, len};
 }
 
@@ -253,6 +247,13 @@ BPlusTreeIterator BPlusTree::scan(Key start, Key end){
     FindRecordMetadata start_data = findRecord(start);
     BPlusTreeIterator iterator{this, start_data.leaf_page, start_data.leaf_slot, end};
 	return iterator; 
+}
+
+// Key doesn't own its bytes. Copies them into `storage` so the key outlives
+// the page guard it was read through.
+static Key ownedKey(const Key& key, std::vector<uint8_t>& storage, TypeId type_id, uint8_t width){
+    storage.assign(key.GetData(), key.GetData() + key.GetSize());
+    return Key::FromBytes(type_id, width, storage.data(), key.GetSize());
 }
 
 
@@ -278,20 +279,14 @@ BPlusTreeIterator BPlusTree::scan(Key start, Key end){
 //     splitLeaf/splitInternal rather than one function branching on page type.)
 page_id_t BPlusTree::splitChild(BTStack bt_stack, Key child){
     FindRecordMetadata child_metadata = findRecord(child);
-    char* new_page_data = new char[PAGE_SIZE];
-    char* child_page_data = new char[PAGE_SIZE];
-    page_id_t fresh_page_id = disk_manager_->allocatePage();
-    // fresh_page_id was just allocated — DiskManager doesn't extend the file
-    // until the first write to a page, so reading it back here would throw
-    // "Read past EOF". new_page is fully built via init() below anyway, so
-    // its buffer starts as plain heap memory instead, same as splitRoot()'s
-    // new_root_data.
-    disk_manager_->readPage(child_metadata.leaf_page, child_page_data);
+    page_id_t fresh_page_id = bpm_->NewPage();
+    WritePageGuard child_guard = bpm_->WritePage(child_metadata.leaf_page, AccessType::Index);
+    WritePageGuard new_guard = bpm_->WritePage(fresh_page_id, AccessType::Index);
 	//pick a pivot record in the child - the midpoint is a good heuristic
         //options: 
             //pick midpoint and walk forward till you hit a live slot
             //any others?
-    SlottedPage child_page(child_page_data);
+    SlottedPage child_page(child_guard.GetDataMut());
     slot_id_t slot_count = child_page.getSlotCount();
     slot_id_t pivot = slot_count / 2;
     auto rec = child_page.getRecord(pivot);
@@ -305,7 +300,7 @@ page_id_t BPlusTree::splitChild(BTStack bt_stack, Key child){
 
     //move [pivot, end] into new right sibling
         //TODO: Modify SlottedPage to allow bulk-move
-    SlottedPage new_page(new_page_data);
+    SlottedPage new_page(new_guard.GetDataMut());
     new_page.init(fresh_page_id, SlottedPageType::LEAF_PAGE);
     new_page.setLeftSibling(child_metadata.leaf_page);
     new_page.setRightSibling(right_sibling_id);
@@ -319,31 +314,25 @@ page_id_t BPlusTree::splitChild(BTStack bt_stack, Key child){
 
     // Deriving the new separator: the pivot's key was COPIED into new_page
     // (see the KEY PROMOTION vs KEY COPY-UP comment above), so a stable copy
-    // of it lives at new_page slot 0 — read it from there instead of from
-    // child_page, whose copy of it is about to be reclaimed by the
-    // compactify() call below (it was tombstoned by the move loop).
+    // of it lives at new_page slot 0. Copied out of the frame because
+    // new_guard is dropped before the key is used.
     auto [pivot_bytes, pivot_len] = new_page.getRecord(0);
-    Key pivot_key = extractKey(reinterpret_cast<const uint8_t*>(pivot_bytes), pivot_len);
-
-    // Persist child_page and new_page before splitRoot()/insertIntoParent()
-    // run — splitRoot() re-reads child_metadata.leaf_page (as left_child_id)
-    // to derive the left subtree's min-key, so that page must already
-    // reflect this split on disk by the time it's called.
-    disk_manager_->writePage(child_metadata.leaf_page, child_page_data);
-    disk_manager_->writePage(fresh_page_id, new_page_data);
+    std::vector<uint8_t> pivot_storage;
+    Key pivot_key = ownedKey(extractKey(reinterpret_cast<const uint8_t*>(pivot_bytes), pivot_len),
+                             pivot_storage, key_type_id_, key_width_);
 
     // The old right sibling (if any) now has fresh_page_id as its left
-    // neighbor instead of child_metadata.leaf_page — read-modify-write it
-    // rather than blindly overwriting, since it's an existing page whose
-    // record contents must be preserved.
+    // neighbor instead of child_metadata.leaf_page.
     if(right_sibling_id != INVALID_PAGE_ID){
-        char* right_sibling_data = new char[PAGE_SIZE];
-        disk_manager_->readPage(right_sibling_id, right_sibling_data);
-        SlottedPage right_sibling(right_sibling_data);
+        WritePageGuard right_guard = bpm_->WritePage(right_sibling_id, AccessType::Index);
+        SlottedPage right_sibling(right_guard.GetDataMut());
         right_sibling.setLeftSibling(fresh_page_id);
-        disk_manager_->writePage(right_sibling_id, right_sibling_data);
-        delete[] right_sibling_data;
     }
+
+    // Release both before splitRoot()/insertIntoParent(): splitRoot()
+    // re-latches child_metadata.leaf_page (as left_child_id).
+    child_guard.Drop();
+    new_guard.Drop();
 
     if(bt_stack.empty()){
         // child_metadata.leaf_page had no parent — it WAS the root. Build a
@@ -354,8 +343,6 @@ page_id_t BPlusTree::splitChild(BTStack bt_stack, Key child){
         insertIntoParent(bt_stack, pivot_key, fresh_page_id);
     }
 
-    delete[] new_page_data;
-    delete[] child_page_data;
     return fresh_page_id;
 }
 
@@ -380,28 +367,24 @@ page_id_t BPlusTree::splitChild(BTStack bt_stack, Key child){
 //   - pivot is chosen key-index-first (num_keys/2) then doubled to land on a
 //     slot boundary, so it always lands exactly on a (key, child) pair —
 //     never splits one down the middle. No tombstone-walk like splitChild's
-//     leaf pivot needs: internal key slots are never tombstoned (no
-//     internal-node deletion path exists yet — see findRecord()'s comment).
+//     leaf pivot needs: internal pages delete only via deletePair() followed
+//     by compactify(), so no dead slots outlive a mutation.
 //   - internal nodes don't participate in sibling-linked range scans (only
 //     leaves do), so no left/right sibling bookkeeping — SlottedPage::init()
 //     already defaults both to INVALID_PAGE_ID.
 page_id_t BPlusTree::splitInternal(BTStack bt_stack, Key internal){
     page_id_t node_page_id = bt_stack.back().page_id;
-    char* new_page_data = new char[PAGE_SIZE];
-    char* node_page_data = new char[PAGE_SIZE];
-    page_id_t fresh_page_id = disk_manager_->allocatePage();
-    // See the matching comment in splitChild() — fresh_page_id was just
-    // allocated and hasn't been written yet, so reading it back would throw
-    // "Read past EOF". new_page is fully built via init() below instead.
-    disk_manager_->readPage(node_page_id, node_page_data);
+    page_id_t fresh_page_id = bpm_->NewPage();
+    WritePageGuard node_guard = bpm_->WritePage(node_page_id, AccessType::Index);
+    WritePageGuard new_guard = bpm_->WritePage(fresh_page_id, AccessType::Index);
 
-    SlottedPage node_page(node_page_data);
+    SlottedPage node_page(node_guard.GetDataMut());
     slot_id_t slot_count = node_page.getSlotCount();       // n = 2 * num_keys
     slot_id_t num_keys = static_cast<slot_id_t>(slot_count / 2);
     slot_id_t pivot_key = static_cast<slot_id_t>(num_keys / 2);
     slot_id_t pivot = static_cast<slot_id_t>(pivot_key * 2); // always pair-aligned
 
-    SlottedPage new_page(new_page_data);
+    SlottedPage new_page(new_guard.GetDataMut());
     new_page.init(fresh_page_id, SlottedPageType::INTERNAL_PAGE);
 
     //move [pivot, end] into new right node — same loop shape as splitChild,
@@ -409,20 +392,26 @@ page_id_t BPlusTree::splitInternal(BTStack bt_stack, Key internal){
     for(slot_id_t slot = pivot; slot < slot_count; ++slot){
         auto [bytes, len] = node_page.getRecord(slot);
         new_page.insertRecord(bytes, len);
-        node_page.deleteRecord(slot);
+    }
+    for(slot_id_t j = pivot_key; j < num_keys; ++j){
+        bool deleted = node_page.deletePair(j);
+        assert(deleted);
+        (void)deleted;
     }
     node_page.compactify();
 
     // Pivot pair is copied up, not promoted (see the comment above this
     // function) — it also travels with its child into new_page, landing at
-    // new_page's own slot 0.
+    // new_page's own slot 0. Copied out of the frame: new_guard drops below.
     auto [separator_bytes, separator_len] = new_page.getRecord(0);
-    Key separator_key = extractKey(reinterpret_cast<const uint8_t*>(separator_bytes), separator_len);
+    std::vector<uint8_t> separator_storage;
+    Key separator_key = ownedKey(extractKey(reinterpret_cast<const uint8_t*>(separator_bytes), separator_len),
+                                 separator_storage, key_type_id_, key_width_);
 
-    // Persist before splitRoot()/insertIntoParent() — splitRoot() re-reads
+    // Release before splitRoot()/insertIntoParent() — splitRoot() re-latches
     // node_page_id (as left_child_id) to derive the left subtree's min-key.
-    disk_manager_->writePage(node_page_id, node_page_data);
-    disk_manager_->writePage(fresh_page_id, new_page_data);
+    node_guard.Drop();
+    new_guard.Drop();
 
     BTStack parent_stack = bt_stack;
     parent_stack.pop_back(); // node_page_id's own parent, one level up from node_page_id itself
@@ -433,8 +422,6 @@ page_id_t BPlusTree::splitInternal(BTStack bt_stack, Key internal){
         insertIntoParent(parent_stack, separator_key, fresh_page_id);
     }
 
-    delete[] new_page_data;
-    delete[] node_page_data;
     return fresh_page_id;
 }
 
@@ -450,15 +437,15 @@ page_id_t BPlusTree::splitInternal(BTStack bt_stack, Key internal){
 // by induction over that same invariant one level down. So a single read of
 // left_child_id suffices regardless of its page type.
 page_id_t BPlusTree::splitRoot(page_id_t left_child_id, Key separator_key, page_id_t right_child_id){
-    char* left_page_data = new char[PAGE_SIZE];
-    disk_manager_->readPage(left_child_id, left_page_data);
-    SlottedPage left_page(left_page_data);
+    // left_guard stays held until new_root is written: left_min_key points into it
+    ReadPageGuard left_guard = bpm_->ReadPage(left_child_id, AccessType::Index);
+    SlottedPageView left_page(left_guard.GetData());
     auto [min_bytes, min_len] = left_page.getRecord(0);
     Key left_min_key = extractKey(reinterpret_cast<const uint8_t*>(min_bytes), min_len);
 
-    page_id_t new_root_id = disk_manager_->allocatePage();
-    char* new_root_data = new char[PAGE_SIZE];
-    SlottedPage new_root(new_root_data);
+    page_id_t new_root_id = bpm_->NewPage();
+    WritePageGuard new_root_guard = bpm_->WritePage(new_root_id, AccessType::Index);
+    SlottedPage new_root(new_root_guard.GetDataMut());
     new_root.init(new_root_id, SlottedPageType::INTERNAL_PAGE);
 
     // Fresh empty page, records inserted in already-ascending order — append
@@ -470,13 +457,10 @@ page_id_t BPlusTree::splitRoot(page_id_t left_child_id, Key separator_key, page_
     new_root.insertRecord(reinterpret_cast<const char*>(&right_child_id), sizeof(right_child_id));
 
     root_page_id = new_root_id;
-    disk_manager_->writePage(new_root_id, new_root_data);
     //root_page_id itself isn't persisted anywhere on disk yet (DiskManager's
     //GlobalMetadata has a root_page_id field but no setter) — a process
     //restart still loses the root pointer. Out of scope here.
 
-    delete[] left_page_data;
-    delete[] new_root_data;
     return new_root_id;
 }
 // Inserts a new (separator_key, new_right_page_id) separator pair into the
@@ -487,27 +471,29 @@ page_id_t BPlusTree::splitRoot(page_id_t left_child_id, Key separator_key, page_
 // into (same contract splitInternal() itself expects of its own bt_stack).
 void BPlusTree::insertIntoParent(BTStack bt_stack, Key separator_key, page_id_t new_right_page_id){
     page_id_t parent_page_id = bt_stack.back().page_id;
-    char* parent_page_data = new char[PAGE_SIZE];
-    disk_manager_->readPage(parent_page_id, parent_page_data);
-    SlottedPage parent_page(parent_page_data);
     uint16_t needed_space = separator_key.GetSize() + sizeof(page_id_t) + sizeof(Slot) * 2; //[key, page_id] slot pair
 
-    if(parent_page.getFreeSpace() < needed_space){
-        parent_page.compactify();
-        // Internal-node key slots are never tombstoned (no internal-node
-        // delete path exists yet), so compactify() never drops an entry
-        // here — logical slot positions are unaffected, nothing to reform.
+    bool fits;
+    {
+        WritePageGuard parent_guard = bpm_->WritePage(parent_page_id, AccessType::Index);
+        SlottedPage parent_page(parent_guard.GetDataMut());
+        if(parent_page.getFreeSpace() < needed_space){
+            // Internal pages hold no dead slots (see splitInternal()), so this
+            // only defragments the heap — slot positions are unaffected.
+            parent_page.compactify();
+        }
+        fits = parent_page.getFreeSpace() >= needed_space;
     }
-    if(parent_page.getFreeSpace() < needed_space){
-        // Still doesn't fit — parent_page itself must split first.
+    if(!fits){
+        // Still doesn't fit — parent_page itself must split first. Guard is
+        // released above since splitInternal() latches parent_page_id itself.
         // bt_stack.back().page_id already IS parent_page_id, which is
         // exactly what splitInternal expects (see its doc comment), so it's
         // passed through unmodified rather than trimmed.
         page_id_t new_candidate_parent = splitInternal(bt_stack, separator_key);
 
-        char* new_parent_page_data = new char[PAGE_SIZE];
-        disk_manager_->readPage(new_candidate_parent, new_parent_page_data);
-        SlottedPage new_parent_page(new_parent_page_data);
+        ReadPageGuard new_parent_guard = bpm_->ReadPage(new_candidate_parent, AccessType::Index);
+        SlottedPageView new_parent_page(new_parent_guard.GetData());
 
         // First slot should always exist — splitInternal never returns an
         // empty right node. Keys can't tie (would imply a duplicate key),
@@ -519,16 +505,13 @@ void BPlusTree::insertIntoParent(BTStack bt_stack, Key separator_key, page_id_t 
             // separator_key belongs in the new right node, not the original.
             parent_page_id = new_candidate_parent;
         }
-        delete[] new_parent_page_data;
-
-        // parent_page_id's on-disk contents changed under splitInternal —
-        // re-read so parent_page reflects the post-split state rather than
-        // the pre-split copy taken above.
-        disk_manager_->readPage(parent_page_id, parent_page_data);
-        parent_page = SlottedPage(parent_page_data);
     }
 
-    // parent_page/parent_page_id are now the correct direct parent.
+    // parent_page_id is now the correct direct parent; latch it fresh so the
+    // page reflects any split above.
+    WritePageGuard parent_guard = bpm_->WritePage(parent_page_id, AccessType::Index);
+    SlottedPage parent_page(parent_guard.GetDataMut());
+
     // Binary search for separator_key among its (key, child) slot pairs —
     // same shape as findRecord()'s internal-node search — to find where the
     // new separator pair belongs.
@@ -546,9 +529,6 @@ void BPlusTree::insertIntoParent(BTStack bt_stack, Key separator_key, page_id_t 
     parent_page.insertRecordAt(logical_pos, reinterpret_cast<const char*>(separator_key.GetData()), separator_key.GetSize());
     parent_page.insertRecordAt(static_cast<slot_id_t>(logical_pos + 1),
                                 reinterpret_cast<const char*>(&new_right_page_id), sizeof(new_right_page_id));
-    disk_manager_->writePage(parent_page_id, parent_page_data);
-
-    delete[] parent_page_data;
 }
 
 //take nodes left_child and left_child+1=right_child, and put keys into left_child. destroy right_child

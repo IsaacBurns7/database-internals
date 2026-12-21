@@ -180,7 +180,7 @@ public:
     BPlusTreeIterator(BPlusTree *tree, page_id_t start_page, slot_id_t start_slot, Key end):
         tree_(tree), page_id_(start_page), start_slot_(start_slot), end_(end){
             data_ = new char[PAGE_SIZE];
-            tree_->disk_manager_->readPage(start_page, data_);
+            loadPage(start_page);
         }
     ~BPlusTreeIterator(){ delete[] data_; }
 
@@ -216,13 +216,20 @@ public:
             // page's LSN and re-seek from last_key_ when it no longer matches.
             if(right == INVALID_PAGE_ID) return std::nullopt;
             page_id_ = right;
-            tree_->disk_manager_->readPage(page_id_, data_);
+            loadPage(page_id_);
             current_page = SlottedPage(data_);
             pos = 0;
         }
     }
 
 private:
+    // Copies the page into data_ and releases the guard, so the iterator
+    // holds no latch between Next() calls.
+    void loadPage(page_id_t page_id){
+        ReadPageGuard guard = tree_->bpm_->ReadPage(page_id, AccessType::Scan);
+        std::memcpy(data_, guard.GetData(), PAGE_SIZE);
+    }
+
     // Tombstone-aware strict upper_bound: first live slot whose key is
     // greater than `key`. Mirrors BPlusTree::findRecord()'s leaf-level
     // binary search, just with a strict-greater comparator instead of >=,

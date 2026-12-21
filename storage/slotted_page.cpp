@@ -165,13 +165,29 @@ std::optional<slot_id_t> SlottedPage::insertRecordAt(slot_id_t logical_pos, cons
  * compactify() reclaims the gap.
  * Returns false if slot_id is out of range or already deleted.
  * After a successful delete, caller must mark the Page dirty.
+ * Internal pages delete through deletePair() instead.
  */
  bool SlottedPage::deleteRecord(slot_id_t slot_id){
 	std::optional<Slot> slot = GetSlot(slot_id);
-	if(!slot.has_value() || slot->offset == 0) return false; //no record exists here 
+	if(!slot.has_value() || slot->offset == 0) return false; //no record exists here
 	slot->offset = 0; //tombstone; offset 0 is never a valid record offset (the header lives there)
 	return SetSlot(slot_id, *slot);
  }
+
+/*
+ * Tombstones the (key, child) pair at pair_idx on an internal page. Does not
+ * compact, so pair indices stay put; call compactify() once afterwards.
+ * Returns false (page untouched) if either slot is out of range or dead.
+ */
+bool SlottedPage::deletePair(slot_id_t pair_idx){
+	assert(getPageType() == SlottedPageType::INTERNAL_PAGE);
+	const slot_id_t key_slot = static_cast<slot_id_t>(pair_idx * 2);
+	const slot_id_t child_slot = static_cast<slot_id_t>(key_slot + 1);
+	if(getRecord(key_slot).second == 0 || getRecord(child_slot).second == 0) return false;
+	deleteRecord(key_slot);
+	deleteRecord(child_slot);
+	return true;
+}
 
 /*
  * Returns a span (pointer + length) into data[] for the record at `slot_id`.
