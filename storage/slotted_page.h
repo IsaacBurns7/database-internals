@@ -12,57 +12,6 @@
 
 using std::cout;
 
-/*
- * SlottedPage — interprets a raw PAGE_SIZE byte buffer as a slotted page.
- *
- * Responsibilities:
- *   - Imposes the physical layout: header | slot array → ... ← record heap.
- *     The slot array grows from the start of the data area forward;
- *     records pack from the end of the page backward. Free space is the
- *     gap between them. This layout supports variable-length records without
- *     fragmentation.
- *   - Exposes stable slot_id handles. A slot_id never changes after insert,
- *     even if compactify() moves the underlying bytes. This is the contract
- *     that B+Tree leaf nodes depend on when storing (key → slot_id) pairs.
- *   - Performs compaction (in-place defragmentation) when free space exists
- *     in total but is fragmented (deleted gaps in the record heap).
- *
- * What SlottedPage deliberately does NOT do:
- *   - It does not own the buffer. It wraps a pointer to Page::data_[].
- *     The Page (and thus BufferPoolManager) owns the memory.
- *   - It does not perform I/O or log modifications.
- *   - It does not interpret record contents — records are opaque byte spans.
- *
- * Physical layout of Page::data_[PAGE_SIZE]:
- *
- *   ┌──────────────────────────────────────────────────────────┐
- *   │  PageHeader (fixed size, at offset 0)                    │
- *   │    page_type, slot_count, free_space_ptr, lsn, ...       │
- *   ├──────────────────────────────────────────────────────────┤
- *   │  Slot[0]  { offset: uint16, length: uint16 }             │
- *   │  Slot[1]  ...                                            │
- *   │  Slot[N-1]                         ↓ grows forward       │
- *   ├────────────────────────  free space  ────────────────────┤
- *   │                                    ↑ grows backward      │
- *   │  record for slot K  (bytes, variable length)             │
- *   │  record for slot 1                                       │
- *   │  record for slot 0                                       │
- *   └──────────────────────────────────────────────────────────┘
- *
- * Deleted slots: set Slot.length = 0 (tombstone). The bytes remain in the
- * heap until compactify() is called. slot_count does NOT decrease — slot
- * indices are never reused within a page lifetime.
- *
- * Design decisions to make before implementing:
- *   - PageHeader layout: how many bytes? must fit page_type, slot_count,
- *     free_space_ptr, reserved space for future fields. Keep it a multiple
- *     of 8 bytes for alignment. This size is FIXED FOREVER once you write
- *     your first page to disk.
- *   - Slot width: 4 bytes (uint16 offset + uint16 length) is typical.
- *     If you want records > 64KB, use uint32 — but that halves max slots.
- *   - Overflow pages: records larger than PAGE_SIZE/2 need a separate
- *     overflow chain. Defer this until B+Tree forces the issue.
- */
 enum SlottedPageType: uint8_t{ 
 	// master, //custom impl 
 	INTERNAL_PAGE,
@@ -165,89 +114,98 @@ private:
 
 /*
  * ============================================================================
- * REFACTORING DIRECTIONS — candidate designs for fixing the insertion-order
- * problem (insertRecord() currently appends at find_first_free_slot_id(),
- * i.e. insertion order, not key order — see the FIX_SLOT_ID discussion).
- * None of these are implemented. Each entry states: the core change, the
- * invariant it establishes (what becomes true/false about slot identity and
- * order after adopting it), and why that invariant is useful to have.
+ * REFACTORING DIRECTIONS — how to make slot order match key order
  * ============================================================================
+ * Problem: insertRecord() places records in insertion order (first free
+ * slot), but BPlusTree's binary search and iterator need key order.
  *
- * (1) IN-PLACE SORTED SHIFT — insertRecordAt(logical_pos, record, len)
- *     Change: caller (BPlusTree) computes the sorted position; SlottedPage
- *       memmove's the Slot[] array to open a gap at that index, writes the
- *       new slot there, max_slot_id++. Same idea applies to delete: shift
- *       the array down instead of tombstoning.
- *     Invariant: physical slot order == key order, always. Slot rank is
- *       NOT stable — inserting/deleting anywhere before an entry changes
- *       every later entry's index. No external structure may hold onto a
- *       slot index across a mutation of the same page.
- *     Why useful: this is the minimum change that makes findRecord's binary
- *       search valid and BPlusTreeIterator::Next()'s ascending-walk
- *       assumption true. Cheapest to implement, cheapest to reason about,
- *       and matches how Postgres's nbtree (B-tree index) pages behave.
+ * (1) In-place sorted shift: caller passes the sorted position; the Slot[]
+ *     array shifts to open a gap there.
+ *     Why: smallest change that makes slot order == key order.
+ * (2) Indirection array: Slot[] stays stable; a second, sorted array of
+ *     slot indices carries the order.
+ *     Why: slot_ids become permanent handles that outside structures can keep.
+ * (3) Redirect on demand: shift like (1), but pin a slot behind a redirect
+ *     stub once something outside needs a durable handle to it.
+ *     Why: stable handles only for the records that need them.
+ * (4) Two page contracts: HeapPage (stable slot_ids, no order) and
+ *     IndexPage (sorted), sharing one slot-array primitive.
+ *     Why: each page type gets an honest contract instead of one class doing both.
+ * (5) Bulk sorted fill: a bulk insert for filling an empty page with
+ *     records already in key order (e.g. the right half of a split).
+ *     Why: avoids per-record shifting cost where it would add up.
  *
- * (2) LOGICAL-ORDER INDIRECTION ARRAY (the design sketched in the original
- *     findRecord() comments, kept here for contrast)
- *     Change: physical Slot[] stays append-only/stable forever (today's
- *       behavior, untouched). A second small array of slot indices, kept
- *       sorted by key, is maintained alongside it; binary search walks the
- *       order array, not the physical array. Insert/delete only ever
- *       memmove entries within the (tiny, index-sized) order array.
- *     Invariant: physical slot_id is a permanent handle — once assigned, it
- *       never changes for the lifetime of the page. Order is enforced by a
- *       second structure, not by physical position.
- *     Why useful: matters only if something outside the page will someday
- *       store (page_id, slot_id) as a durable pointer — e.g. a future
- *       secondary index pointing into these pages the way Postgres TIDs
- *       point into heap pages. Not needed for this project today (no
- *       secondary indexes exist), so this is strictly more bookkeeping
- *       (an extra array, an extra indirection on every lookup) for an
- *       invariant nothing currently relies on. Worth revisiting only if
- *       secondary indexes get planned.
+ * ----------------------------------------------------------------------------
+ * TAKEN: (1), as insertRecordAt().
+ * ----------------------------------------------------------------------------
+ * BPlusTree computes the lower-bound position for the key; insertRecordAt()
+ * either reuses the tombstone just before that position or shifts
+ * Slot[pos..] up by one. Delete still tombstones rather than shifting.
+ *
+ * Solves: slot order == key order (ignoring tombstones), which makes
+ * findRecord()'s binary search valid and lets BPlusTreeIterator::Next()
+ * walk a leaf in ascending order. Matches how Postgres nbtree pages behave.
+ *
+ * Cost: slot_id is NOT stable. An insert before an entry changes that
+ * entry's slot_id, and compactify() renumbers slots too. Nothing outside the
+ * page may hold a slot_id across a mutation of that page.
+ *
+ * ----------------------------------------------------------------------------
+ * NOT TAKEN
+ * ----------------------------------------------------------------------------
+ *
+ * (2) LOGICAL-ORDER INDIRECTION ARRAY
+ *     Change: physical Slot[] stays append-only and stable (the old
+ *       behavior). A second small array of slot indices, kept sorted by key,
+ *       sits alongside it; binary search walks the order array instead of
+ *       the physical one. Insert/delete only memmove entries within that
+ *       order array.
+ *     Invariant: a physical slot_id is a permanent handle for the lifetime
+ *       of the page. Order comes from the second structure, not position.
+ *     When it matters: only if something outside the page will store
+ *       (page_id, slot_id) as a durable pointer, e.g. a secondary index
+ *       pointing into these pages the way Postgres TIDs point into heap
+ *       pages. No secondary indexes exist here, so today it's extra
+ *       bookkeeping (another array, another indirection on every lookup)
+ *       for an invariant nothing relies on.
  *
  * (3) REDIRECT-ON-DEMAND (hybrid of 1 and 2, modeled on Postgres HOT /
  *     LP_REDIRECT line pointers)
- *     Change: default to (1) — slots shift freely. But the moment some
- *       external structure needs a durable handle to a specific record, that
- *       slot is converted to a permanent "redirect" stub (never moves again,
- *       never reused) whose payload is just "the record actually lives at
- *       slot X now" — updated whenever the real entry's position changes.
- *     Invariant: slot stability is opt-in and paid for only by the records
- *       that need it, not by every record in the page.
- *     Why useful: gets you (2)'s external-pointer durability without (2)'s
- *       blanket overhead. Meaningfully more complex to implement/test than
- *       either (1) or (2) alone — only worth it if most records never need a
- *       durable external handle but a few do.
+ *     Change: default to (1), with slots shifting freely. When an external
+ *       structure needs a durable handle to a specific record, that slot
+ *       becomes a permanent redirect stub (never moves, never reused) whose
+ *       payload says "the record now lives at slot X", updated whenever the
+ *       real entry moves.
+ *     Invariant: slot stability is opt-in, paid for only by the records
+ *       that need it.
+ *     When it matters: gives (2)'s durable external pointers without (2)'s
+ *       blanket overhead, but is more complex to implement and test than
+ *       either. Only worth it if most records never need a durable handle
+ *       and a few do.
  *
  * (4) SPLIT INTO TWO PAGE CONTRACTS — HeapPage vs IndexPage
- *     Change: factor today's SlottedPage into a shared low-level "physical
- *       slot array + record heap" primitive, then layer two distinct
- *       policies on top: a Heap policy (append/reuse-first-free, slot_id
- *       stable forever, no order guarantee — today's actual behavior) and an
- *       Index policy (sorted insert/delete via (1), rank not stable). Pick
- *       the policy per page based on SlottedPageType.
- *     Invariant: each page type gets an honest, distinct contract instead of
- *       one class trying to satisfy both at once.
- *     Why useful: this codebase already has heap_organized_table.cpp and
- *       index_organized_table.cpp under ch1/, i.e. heap-organized tables are
- *       an explicit future direction, not a hypothetical. The current bug is
- *       exactly "a heap-page policy (find_first_free_slot_id) applied to a
- *       page that's actually playing an index-page role" — splitting the
- *       contract now means this exact confusion can't recur when a real heap
- *       table gets built later.
+ *     Change: factor SlottedPage into a shared "slot array + record heap"
+ *       primitive with two policies on top: Heap (append / reuse first free,
+ *       slot_id stable forever, no order) and Index (sorted insert via (1),
+ *       slot_id not stable). Choose per page from SlottedPageType.
+ *     Invariant: each page type has one distinct, honest contract.
+ *     When it matters: ch1/ already has heap_organized_table.cpp and
+ *       index_organized_table.cpp, so heap tables are a planned direction.
+ *       The original bug was a heap policy (find_first_free_slot_id) applied
+ *       to a page playing an index role; splitting the contract keeps that
+ *       from recurring when a real heap table is built. insertRecord() and
+ *       insertRecordAt() living side by side is the first step toward this.
  *
- * (5) BULK/APPEND-SORTED FAST PATH for splitChild()
- *     Change: add an insertSortedRange()-style bulk op for the specific case
- *       of populating a freshly-initialized (empty) page with records already
- *       known to be in ascending key order — e.g. the right half of a split.
- *       On an empty page, "append in order" and "insert in sorted position"
- *       are the same operation, so no per-record shifting is needed at all.
- *     Invariant: none new — this is a fast path for a case (1) already
- *       handles correctly, not a new ordering guarantee.
- *     Why useful: splitChild() today does per-record delete+insert in a loop;
- *       once (1) makes every insert a potential O(n) shift, splitting a full
- *       page one record at a time becomes O(n^2). A bulk path restores O(n)
- *       for the one place this actually matters — worth flagging even though
- *       it's a performance refactor, not a correctness one.
+ * (5) BULK / APPEND-SORTED FAST PATH for splitChild()
+ *     Change: an insertSortedRange()-style bulk op for filling a freshly
+ *       initialized (empty) page with records already in ascending key
+ *       order. On an empty page, appending in order and inserting in sorted
+ *       position are the same thing, so no per-record shifting is needed.
+ *     Invariant: none new. It's a fast path for a case (1) already handles.
+ *     When it matters: performance only. If splitChild() filled the new
+ *       page with insertRecordAt() one record at a time, each insert could
+ *       shift, making a split O(n^2). Today splitChild() uses insertRecord()
+ *       (append) on the empty page, which is already O(n) per split, so this
+ *       is only needed if that path changes. The per-record deleteRecord()
+ *       on the old page leaves tombstones that a bulk op could also avoid.
  */
