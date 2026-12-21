@@ -153,3 +153,105 @@ TEST_F(SlottedPageTest, PageFullTest) {
     
     EXPECT_FALSE(slot.has_value());
 }
+
+// Helper: record at `slot_id` as a string, or "<dead>" if tombstoned.
+static std::string RecordAt(const SlottedPageView& p, slot_id_t slot_id) {
+    auto [bytes, len] = p.getRecord(slot_id);
+    return bytes ? std::string(bytes, len) : "<dead>";
+}
+
+// 7. insertRecordAt keeps key order by shifting later slots up
+TEST_F(SlottedPageTest, InsertAtShiftsToKeepOrder) {
+    page->init(TEST_PAGE_ID, SlottedPageType::LEAF_PAGE);
+
+    EXPECT_EQ(page->insertRecordAt(0, "a", 1), 0);
+    EXPECT_EQ(page->insertRecordAt(1, "e", 1), 1);
+    EXPECT_EQ(page->insertRecordAt(1, "c", 1), 1);  // lands between a and e
+
+    ASSERT_EQ(page->getSlotCount(), 3);
+    EXPECT_EQ(RecordAt(*page, 0), "a");
+    EXPECT_EQ(RecordAt(*page, 1), "c");
+    EXPECT_EQ(RecordAt(*page, 2), "e");
+}
+
+// 8. insertRecordAt reuses a tombstone sitting just before logical_pos
+// (the delete + reinsert pattern of a size-changing update)
+TEST_F(SlottedPageTest, InsertAtReusesPrecedingTombstone) {
+    page->init(TEST_PAGE_ID, SlottedPageType::LEAF_PAGE);
+    page->insertRecordAt(0, "a", 1);
+    page->insertRecordAt(1, "c", 1);
+    page->insertRecordAt(2, "e", 1);
+    ASSERT_TRUE(page->deleteRecord(1));
+
+    // lower_bound("dd") is slot 2 ("e"); slot 1 is dead, so it gets reused
+    uint16_t slots_before = page->getSlotCount();
+    EXPECT_EQ(page->insertRecordAt(2, "dd", 2), 1);
+    EXPECT_EQ(page->getSlotCount(), slots_before);  // no new slot, no shift
+
+    EXPECT_EQ(RecordAt(*page, 0), "a");
+    EXPECT_EQ(RecordAt(*page, 1), "dd");
+    EXPECT_EQ(RecordAt(*page, 2), "e");
+}
+
+// 9. logical_pos 0 has no preceding slot, so it always shifts
+TEST_F(SlottedPageTest, InsertAtPositionZeroNeverReuses) {
+    page->init(TEST_PAGE_ID, SlottedPageType::LEAF_PAGE);
+    page->insertRecordAt(0, "b", 1);
+    page->insertRecordAt(1, "c", 1);
+    ASSERT_TRUE(page->deleteRecord(1));
+
+    EXPECT_EQ(page->insertRecordAt(0, "a", 1), 0);
+    EXPECT_EQ(page->getSlotCount(), 3);
+    EXPECT_EQ(RecordAt(*page, 0), "a");
+    EXPECT_EQ(RecordAt(*page, 1), "b");
+    EXPECT_EQ(RecordAt(*page, 2), "<dead>");
+}
+
+// 10. getTotalFreeSpace counts only live records, including after a
+// tombstone is reused (the old record's bytes must not be orphaned)
+TEST_F(SlottedPageTest, TotalFreeSpaceTracksLiveRecords) {
+    page->init(TEST_PAGE_ID, SlottedPageType::LEAF_PAGE);
+    const uint16_t empty = page->getTotalFreeSpace();
+    const uint16_t per_byte_record = sizeof(Slot) + 1;
+
+    page->insertRecordAt(0, "a", 1);
+    page->insertRecordAt(1, "c", 1);
+    page->insertRecordAt(2, "e", 1);
+    EXPECT_EQ(page->getTotalFreeSpace(), empty - 3 * per_byte_record);
+
+    ASSERT_TRUE(page->deleteRecord(1));
+    EXPECT_EQ(page->getTotalFreeSpace(), empty - 2 * per_byte_record);
+
+    ASSERT_EQ(page->insertRecordAt(2, "dd", 2), 1);  // reuses the tombstone
+    EXPECT_EQ(page->getTotalFreeSpace(), empty - 2 * per_byte_record - (sizeof(Slot) + 2));
+
+    // and compaction frees exactly what was promised
+    uint16_t promised = page->getTotalFreeSpace();
+    page->compactify();
+    EXPECT_EQ(page->getFreeSpace(), promised);
+}
+
+// 11. insertRecord planned to reuse a tombstone but had to compact first:
+// compaction drops that tombstone, so the record must go into a new slot
+// instead of overwriting whatever live record now sits at the old id
+TEST_F(SlottedPageTest, InsertRecordCompactionDoesNotClobberLiveSlot) {
+    page->init(TEST_PAGE_ID, SlottedPageType::LEAF_PAGE);
+    std::string x(1000, 'x');
+    std::vector<slot_id_t> ids;
+    while (auto id = page->insertRecord(x.data(), x.size())) ids.push_back(*id);
+    ASSERT_GE(ids.size(), 3u);
+    ASSERT_TRUE(page->deleteRecord(ids[0]));
+    ASSERT_TRUE(page->deleteRecord(ids[2]));
+
+    std::string y(1500, 'y');  // too big for the gap, fits after compaction
+    ASSERT_TRUE(page->insertRecord(y.data(), y.size()).has_value());
+
+    size_t live_x = 0, live_y = 0;
+    for (slot_id_t i = 0; i < page->getSlotCount(); ++i) {
+        std::string r = RecordAt(*page, i);
+        if (r == x) live_x++;
+        else if (r == y) live_y++;
+    }
+    EXPECT_EQ(live_x, ids.size() - 2);
+    EXPECT_EQ(live_y, 1u);
+}
