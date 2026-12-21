@@ -146,7 +146,7 @@ private:
  * ============================================================================
  * ITERATOR DESIGN — Next() and the slot_id-shifts-under-mutation problem
  * ============================================================================
- * SlottedPage::insertRecordAt() (analysis.md Appendix 1) makes physical slot
+ * SlottedPage::insertRecordAt() makes physical slot
  * order == key order WITHIN a page, but slot_id itself is not a stable
  * handle across mutations: an insert anywhere before a cached slot_id shifts
  * it forward, and compactify() (which now also drops tombstoned entries from
@@ -174,9 +174,7 @@ private:
  *     valid again and (A)'s per-call search cost goes away, because
  *     concurrent mutation of a latched page is externally forbidden rather
  *     than defended against by re-deriving position. Not worth building
- *     before latch crabbing lands — there is nothing yet to latch against,
- *     and there is no mutex anywhere in this codebase today (per
- *     analysis.md).
+ *     before latch crabbing lands.
  *
  * (C) MATERIALIZE THE PAGE ONCE PER CROSSING — FUTURE, needs MVCC. Once
  *     multi-version reads exist, the iterator could copy every version-

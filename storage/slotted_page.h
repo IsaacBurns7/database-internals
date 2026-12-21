@@ -198,8 +198,7 @@ private:
  *     Why useful: this is the minimum change that makes findRecord's binary
  *       search valid and BPlusTreeIterator::Next()'s ascending-walk
  *       assumption true. Cheapest to implement, cheapest to reason about,
- *       and matches how Postgres's nbtree (B-tree index) pages behave —
- *       see FIX_SLOT_ID appendix in analysis.md for the full comparison.
+ *       and matches how Postgres's nbtree (B-tree index) pages behave.
  *
  * (2) LOGICAL-ORDER INDIRECTION ARRAY (the design sketched in the original
  *     findRecord() comments, kept here for contrast)

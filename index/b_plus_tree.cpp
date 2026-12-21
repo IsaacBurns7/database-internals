@@ -71,7 +71,7 @@ Key BPlusTree::extractKey(const uint8_t *record, uint16_t len) const {
 /*
  * ARCHIVED — findRecordLinear(): the pre-binary-search implementation, kept
  * only for reference. Superseded by the binary-search findRecord() below
- * once SlottedPage::insertRecordAt() (see analysis.md Appendix 1) made
+ * once SlottedPage::insertRecordAt() made
  * physical slot order == key order, which is what a real binary search
  * requires. Not compiled — this whole block is a comment.
  *
@@ -337,8 +337,7 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
 	//
 	// Unlike the internal-node search above, leaf slots CAN be tombstoned —
 	// remove() calls deleteRecord(), which zeroes Slot.offset without
-	// shifting the array (analysis.md Appendix 1 scopes the fix to ordered
-	// insert only; delete stays tombstone-based). A tombstoned slot has no
+	// shifting the array (delete stays tombstone-based). A tombstoned slot has no
 	// recoverable key, so a textbook binary search can't compare against it
 	// directly. When the probed slot is dead, scan forward for the nearest
 	// live slot to stand in for it: if one exists inside the current
@@ -403,8 +402,8 @@ bool BPlusTree::insert(uint8_t* record, uint16_t len){
     // insert at the sorted position findRecord() already computed —
     // find_record_metadata.leaf_slot is lower_bound(key) within this leaf,
     // which is exactly where this record belongs among its siblings.
-    // insertRecordAt() shifts the Slot[] array to open a gap there (see
-    // analysis.md Appendix 1), instead of appending at slot_count like the
+    // insertRecordAt() shifts the Slot[] array to open a gap there,
+    // instead of appending at slot_count like the
     // old insertRecord() call this replaces.
     //
     // No external getFreeSpace()/compactify() pre-check here on purpose:

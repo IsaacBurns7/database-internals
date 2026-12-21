@@ -40,11 +40,6 @@ using std::cout;
  *   └──────────────────────────────────────────────────────────┘
  *
  * Deleted slots: set Slot.length = 0 (tombstone). 
- *
- * Design decisions made during implementation:
- *   - PageHeader layout
- *   - Slot width: 4 bytes (uint16 offset + uint16 length) 
- *     for future reference: records > 64KB, use uint32
  * TODO UNIMPLEMENTED: 
  * - Overflow pages: records larger than PAGE_SIZE/2 need a separate
  *     overflow chain. 
@@ -77,9 +72,7 @@ void SlottedPage::init(page_id_t assigned_id, SlottedPageType type) {
  *   - `length` == 0, because zero-length records are tombstones
  *
  * NOTE on compactify() interaction: compactify() drops tombstoned slots,
- * including the one this was about to reuse. So if compaction is needed,
- * the reuse plan is abandoned and the record always gets a brand-new slot
- * at the end (which is why that case needs length + sizeof(Slot)).
+ * including the one this was about to reuse; if compaction is needed, reuse plan is abandoned 
  */
 std::optional<slot_id_t> SlottedPage::insertRecord(const char* record, uint16_t length){
 	if(length == 0) return std::nullopt;
@@ -105,51 +98,25 @@ std::optional<slot_id_t> SlottedPage::insertRecord(const char* record, uint16_t 
 }
 
 /*
- * Inserts a record at an explicit logical slot position, keeping the
- * Slot[] array in key order. Unlike insertRecord(), which ignores order.
- * The caller (BPlusTree) computes `logical_pos` as a lower bound: the first
- * live slot whose key is >= the new key (or max_slot_id if none). So every
- * live slot before logical_pos has a smaller key. SlottedPage never
- * inspects record contents, only where it's told to place it.
+ * Ordered insert: places the record at `logical_pos` in the Slot[] array,
+ * where the caller (BPlusTree) passes the lower bound for the record's key.
+ * SlottedPage never looks at record contents.
  *
- * Two paths:
+ * If slot logical_pos - 1 is a tombstone and the record fits contiguously,
+ * the tombstone is reused. Otherwise Slot[logical_pos..] shifts up by one,
+ * so the slot_id of every later entry changes.
  *
- *   (a) TOMBSTONE REUSE. A tombstone carries no key, so it imposes no
- *       ordering constraint. Any dead slot in the run immediately before
- *       logical_pos sits between the predecessor (< key) and logical_pos
- *       (>= key), so writing the new record there keeps the page sorted.
- *       Reuses slot logical_pos - 1: no memmove, no new slot, no slot_id
- *       of any other entry changes. Common in practice: a size-changing
- *       update is deleteRecord() + insertRecordAt() of the same key, which
- *       lands exactly on the tombstone it just left. Taken only when the
- *       record fits in the contiguous gap, because compactify() would drop
- *       that tombstone.
- *
- *   (b) SHIFT. Otherwise memmove Slot[logical_pos..] up by one and write a
- *       brand-new slot at logical_pos. Every entry at index >= logical_pos
- *       has its slot_id shifted up by one: slot rank is NOT stable across
- *       this call (see analysis.md Appendix 1, "(1a) ordered insert").
- *
- * Returns the slot_id the record landed at (logical_pos - 1 for path (a),
- * logical_pos or its post-compaction equivalent for path (b)), or
- * std::nullopt if length == 0, logical_pos is out of range
- * (> current slot count), or there isn't enough space even after
- * compactify().
- *
- * NOTE on compactify() interaction: compactify() drops dead (tombstoned)
- * entries from the Slot[] array, which would silently invalidate
- * logical_pos because the caller computed it against the pre-compaction
- * layout. Before compacting, this counts how many of the entries strictly
- * before logical_pos are live. That count is exactly logical_pos's new
- * position once the dead ones ahead of it are gone, since compaction only
- * ever removes entries and never reorders the live ones.
+ * Returns the slot_id the record landed at (may differ from logical_pos),
+ * or std::nullopt if length == 0, logical_pos > slot count, or there isn't
+ * enough space even after compactify().
  */
 std::optional<slot_id_t> SlottedPage::insertRecordAt(slot_id_t logical_pos, const char* record, uint16_t length){
 	if(length == 0) return std::nullopt;
 	SlottedPageHeader* header = GetMutableHeader();
 	if(logical_pos > header->max_slot_id) return std::nullopt;
 
-	// (a) tombstone reuse
+	// (a) tombstone reuse: a tombstone has no key, so filling the one just before
+	// logical_pos keeps order. Skipped if compactify() is needed, since it drops tombstones.
 	if(logical_pos > 0 && GetSlot(logical_pos - 1)->offset == 0
 	   && canInsertContigious(length, /*needs_new_slot=*/false)){
 		header->free_space_ptr -= length;
@@ -171,8 +138,8 @@ std::optional<slot_id_t> SlottedPage::insertRecordAt(slot_id_t logical_pos, cons
 			std::optional<Slot> s = GetSlot(i);
 			if(s && s->offset != 0) live_before++;
 		}
-		compactify();
-		logical_pos = live_before;
+		compactify(); //drops tombstones without reordering live slots...
+		logical_pos = live_before; //...so logical_pos moves down to the live count before it
 	}
 
 	header->free_space_ptr -= length;
