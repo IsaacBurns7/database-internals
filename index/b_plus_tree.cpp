@@ -37,6 +37,11 @@
 
 /*
 Extracts the key from the record by utilizing internal schema_, key_type_id_, key_col_idx_, and key_width_  
+Reads the key bytes directly at schema_->GetColumn(key_col_idx_).GetOffset()
+inside the raw serialized tuple — no full Tuple::Deserialize, no heap allocations.
+Caveat: Column::GetOffset() only matches the serialized layout when no
+variable-length column precedes key_col_idx_ (Tuple::Serialize writes columns
+sequentially with no fixed/variable split yet, and no null bitmap prefix).
 */
 Key BPlusTree::extractKey(const uint8_t *record, uint16_t len) const {
 	if (record == nullptr || len == 0) {
@@ -197,22 +202,24 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
     FindRecordMetadata ret{};
     BTStack bt_stack{};
 	page_id_t current_page_id = root_page_id;
-	ReadPageGuard rpg = bpm_->ReadPage(root_page_id, AccessType::Lookup);
-	const char*  current_page_data = rpg.GetData();
+	// Pin + read-latch the current node through the BPM. current_page_data is a
+	// non-owning view into the guard's frame, so it is only valid while `guard`
+	// holds that page — every time `guard` moves to a child, re-point the view.
+	ReadPageGuard guard = bpm_->ReadPage(current_page_id, AccessType::Lookup);
+	SlottedPageView current_page_data(guard.GetData());
 	while (true) {
-		const SlottedPageHeader* current_page_header = reinterpret_cast<const SlottedPageHeader*>(current_page_data);
-		if (current_page_header.page_type == SlottedPageType::LEAF_PAGE) break;
+		if (current_page_data.getPageType() == SlottedPageType::LEAF_PAGE) break;
         //internal node layout
             //slot 2*j holds key j, slot 2*j+1 holds child page_id, where all keys in child >= key j
         //binary search
             //lo = first index > target 
             //floor child = lo - 1
-		slot_id_t n = current_page.getSlotCount();
+		slot_id_t n = current_page_data.getSlotCount();
 		slot_id_t num_keys = static_cast<slot_id_t>(n / 2);
 		slot_id_t lo = 0, hi = num_keys;
 		while (lo < hi) {
 			slot_id_t mid = static_cast<slot_id_t>(lo + (hi - lo) / 2);
-			auto [bytes, len] = current_page.getRecord(static_cast<slot_id_t>(mid * 2));
+			auto [bytes, len] = current_page_data.getRecord(static_cast<slot_id_t>(mid * 2));
 			Key key = extractKey(reinterpret_cast<const uint8_t*>(bytes), len);
 			if (key.Compare(target) <= 0) lo = static_cast<slot_id_t>(mid + 1);
 			else hi = mid;
@@ -223,54 +230,29 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
         slot_id_t floor_idx = (lo > 0) ? static_cast<slot_id_t>(lo - 1) : 0;
 		slot_id_t page_slot = static_cast<slot_id_t>(floor_idx * 2 + 1);
 
-		auto [page_bytes, page_len] = current_page.getRecord(page_slot);
+		auto [page_bytes, page_len] = current_page_data.getRecord(page_slot);
 		page_id_t child_page_id;
 		std::memcpy(&child_page_id, page_bytes, sizeof(page_id_t));
         bt_stack.push_back({current_page_id, page_slot});
 
-		//disk_manager_->readPage(child_page_id, current_page_data);
-		std::optional<ReadPageGuard> rpg = bpm_->CheckedReadPage(child_page_id, AccessType::Lookup); _
+		// Latch the child before releasing the parent: the move-assign below
+		// constructs the child's guard first, then drops the parent's.
+		guard = bpm_->ReadPage(child_page_id, AccessType::Lookup);
+		current_page_data = SlottedPageView(guard.GetData());
         current_page_id = child_page_id;
 
     }
 
-	// Leaf binary search: every slot is a raw serialized tuple. extractKey()
-	// reads the key bytes directly at schema_->GetColumn(key_col_idx_).GetOffset()
-	// inside the record — no full Tuple::Deserialize, no heap allocations.
-	// Caveat: Column::GetOffset() only matches the serialized layout when no
-	// variable-length column precedes key_col_idx_ (Tuple::Serialize writes columns
-	// sequentially with no fixed/variable split yet, and no null bitmap prefix).
-	//
-	// Unlike the internal-node search above, leaf slots CAN be tombstoned —
-	// remove() calls deleteRecord(), which zeroes Slot.offset without
-	// shifting the array (delete stays tombstone-based). A tombstoned slot has no
-	// recoverable key, so a textbook binary search can't compare against it
-	// directly. When the probed slot is dead, scan forward for the nearest
-	// live slot to stand in for it: if one exists inside the current
-	// [lo, hi) bracket, use its position/key to decide the branch exactly as
-	// the vanilla binary search would; if the whole remaining bracket is
-	// dead, shrink hi to mid (the answer must be to the left). This stays
-	// close to O(log n) in the common case, degrading only near long
-	// tombstone runs.
-	//
-	// `best` tracks the closest live match found so far, separately from
-	// lo/hi. The forward scan can land probe on a live slot that sits
-	// exactly at the current hi (a tombstone run ending right at the
-	// boundary) — checking `probe >= hi` there would wrongly treat that as
-	// "nothing live in range" and discard a real match. Checking rec.second
-	// (whether the scan actually stopped on a live slot, vs ran out of
-	// slots) fixes that, but then shrinking hi to probe stops making
-	// progress toward lo whenever probe keeps re-resolving to the same
-	// slot — so the branch shrinks hi to mid (mid is what guarantees lo/hi
-	// converge) and stashes probe in best instead of relying on lo/hi alone
-	// to carry the answer out of the loop.
-	SlottedPage leaf(current_page_data);
+	// Leaf binary search for the first live slot with key >= target.
+	// Leaf slots can be tombstoned (see index/leaf_search_tombstones.md).
+	const SlottedPageView& leaf = current_page_data;
 	slot_id_t n = leaf.getSlotCount();
 	slot_id_t lo = 0, hi = n;
 	slot_id_t best = n;  // n means "no live match found yet"
-    //what is this ugly ass code... 
 	while (lo < hi) {
 		slot_id_t mid = static_cast<slot_id_t>(lo + (hi - lo) / 2);
+		// probing for first live slot at or after mid. A long run of
+		// tombstones makes this linear, so worst case degrades to O(n).
 		slot_id_t probe = mid;
 		auto rec = leaf.getRecord(probe);
 		while (rec.second == 0 && probe < hi) {
@@ -295,7 +277,6 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
     ret.leaf_page = current_page_id;
     ret.leaf_slot = l;
     ret.bt_stack = std::move(bt_stack);
-    delete[] current_page_data;
     return ret;
 }
 
