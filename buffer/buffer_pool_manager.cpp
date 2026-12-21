@@ -96,7 +96,10 @@ auto BufferPoolManager::Size() const -> size_t { return num_frames_; }
  * @brief Allocates a new page on disk.
  *
  * ### Implementation
- * Sends an allocation request to the disk scheduler 
+ * Sends an allocation request to the disk scheduler, then writes a zeroed
+ * page so a later Read/WritePage miss can read it (otherwise "Read past EOF"
+ * and a leaked frame). Previously called future.get() twice, which always
+ * returned INVALID_PAGE_ID.
  *
  * @return The page ID of the newly allocated page, or INVALID_PAGE_ID in case of allocation failure. 
 */
@@ -105,9 +108,19 @@ auto BufferPoolManager::NewPage() -> page_id_t {
 	AllocateRequest alloc_req{std::promise<page_id_t>{}};
 	auto future_page_id = alloc_req.done.get_future();
 	disk_scheduler_->Schedule_Single(std::move(alloc_req));
-	future_page_id.get();
-	if(!future_page_id.valid()) return INVALID_PAGE_ID; 
-	return future_page_id.get(); 
+	page_id_t page_id;
+	try{
+		page_id = future_page_id.get();
+	}catch(...){
+		return INVALID_PAGE_ID;
+	}
+	// zero-fill on disk so the first Read/WritePage miss doesn't read past EOF
+	std::vector<char> zeros(PAGE_SIZE, 0);
+	WriteRequest write_req{page_id, zeros.data(), std::promise<void>{}};
+	auto written = write_req.done.get_future();
+	disk_scheduler_->Schedule_Single(std::move(write_req));
+	written.get();
+	return page_id;
 }
 
 /**
