@@ -22,6 +22,7 @@
 #include <concepts> 
 #include <memory>
 #include <shared_mutex>
+#include <mutex>
 
 /*
 has access to:
@@ -52,6 +53,35 @@ struct Breadcrumb {
     slot_id_t child_slot;
 };
 using BTStack = std::vector<Breadcrumb>;
+
+// a write-latched page on the pessimistic insert path (latch_crabbing.md Step 4)
+struct LatchedCrumb {
+    WritePageGuard guard;
+    slot_id_t child_slot_in_parent;  // slot in this page we descended through; unused for the leaf
+};
+
+struct LatchedPath {
+    std::unique_lock<std::shared_mutex> root_lock;  // held until the root is known safe
+    std::vector<LatchedCrumb> crumbs;               // top..bottom, unsafe suffix only
+
+    // Keep only crumbs.back(), the safe node. Splits only propagate upward and stop at the
+    // first safe node, so nothing above it is touched; we keep its latch, so no other
+    // thread can use up its free space. Changes to the released ancestors can't affect us.
+    void releaseAncestors(){
+        if(root_lock.owns_lock()) root_lock.unlock();
+        for(size_t i = 0; i + 1 < crumbs.size(); ++i) crumbs[i].guard.Drop();  // top-down
+        crumbs.erase(crumbs.begin(), crumbs.end() - 1);
+    }
+};
+
+// one page split under already-held latches (latch_crabbing.md Step 5)
+struct SplitResult {
+    page_id_t right_id;
+    WritePageGuard right;                // fresh page; nobody else can reach it yet
+    std::vector<uint8_t> separator_storage;
+    Key separator;                       // owned copy, points into separator_storage
+    slot_id_t pivot_pair;                // internal splits only
+};
 struct FindRecordMetadata{
     page_id_t leaf_page; //because our IOT implementation only stores data in leaf nodes 
     slot_id_t leaf_slot; //equals -1=2^16 if none is found... ? 
@@ -111,6 +141,9 @@ private:
 	bool tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len);
 	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified
 	void insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len);
+	uint16_t maxPairSize() const;  // largest (key, child) pair an internal page may need to absorb
+	SplitResult splitLeaf(WritePageGuard& leaf);  // Step 5
+	void insertIntoParent(LatchedPath& path, const Key& sep, page_id_t right_id);  // Step 5
 
 	page_id_t splitChild(BTStack bt_stack, Key child); //returns new child
     page_id_t splitInternal(BTStack bt_stack, Key internal); //returns new internal

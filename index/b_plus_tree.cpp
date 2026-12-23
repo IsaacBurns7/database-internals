@@ -3,6 +3,7 @@
 #include "type/schema.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 
 /*
@@ -203,11 +204,57 @@ bool BPlusTree::insertOptimistic(const Key& key, const uint8_t* rec, uint16_t le
     return tryInsertIntoLeaf(leaf, key, rec, len);
 }
 
-// TODO: write-crab down, release ancestors when a child is safe (latch_crabbing.md Step 4)
-// TODO(root latch): exclusive root_latch_, held until the root is known safe
+// Use the largest possible key, not this insert's: the separator coming up from a split
+// below isn't known yet. VARCHAR keys are bounded only by the record size.
+uint16_t BPlusTree::maxPairSize() const {
+    uint16_t max_key = key_type_id_ == TypeId::VARCHAR ? kMaxRecordSize : key_width_;
+    return static_cast<uint16_t>(max_key + sizeof(page_id_t) + 2 * sizeof(Slot));
+}
+
+// write-crab down, release ancestors when a child is safe (latch_crabbing.md Step 4)
+// TODO: "safe" checks (leaf: len + sizeof(Slot), internal: maxPairSize()) duplicate
+//   insertRecordAt's space check; expose a SlottedPage::canFit(len) and use it for both
 void BPlusTree::insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len){
-    (void)key; (void)rec; (void)len;
-    assert(false && "insertPessimistic not implemented");
+    LatchedPath path;
+    path.root_lock = std::unique_lock(*root_latch_);
+    page_id_t pid = root_page_id;
+    while(true){
+        WritePageGuard g = bpm_->WritePage(pid, AccessType::Index);
+        SlottedPageView v(g.GetData());
+        bool is_leaf = v.getPageType() == SlottedPageType::LEAF_PAGE;
+        bool safe = is_leaf ? v.getTotalFreeSpace() >= len + sizeof(Slot)
+                            : v.getTotalFreeSpace() >= maxPairSize();
+        ChildRef next = is_leaf ? ChildRef{} : childFor(v, key);
+        path.crumbs.push_back({std::move(g), next.child_slot_in_parent});
+        if(safe) path.releaseAncestors();
+        if(is_leaf) break;
+        pid = next.child;
+    }
+
+    WritePageGuard& leaf = path.crumbs.back().guard;
+    // the leaf may have gained room since the optimistic pass
+    if(tryInsertIntoLeaf(leaf, key, rec, len)) return;
+
+    SplitResult s = splitLeaf(leaf);  // fresh right leaf, latched; separator copied out
+    WritePageGuard& target = key.Compare(s.separator) >= 0 ? s.right : leaf;
+    bool inserted = tryInsertIntoLeaf(target, key, rec, len);
+    assert(inserted);  // kMaxRecordSize guarantees room after one split
+    (void)inserted;
+
+    insertIntoParent(path, s.separator, s.right_id);
+}
+
+// TODO: today's splitChild body minus findRecord/parent wiring (latch_crabbing.md Step 5)
+SplitResult BPlusTree::splitLeaf(WritePageGuard& leaf){
+    (void)leaf;
+    assert(false && "splitLeaf not implemented");
+    std::abort();
+}
+
+// TODO: wire the separator into path's parent, splitting upward (latch_crabbing.md Step 5)
+void BPlusTree::insertIntoParent(LatchedPath& path, const Key& sep, page_id_t right_id){
+    (void)path; (void)sep; (void)right_id;
+    assert(false && "insertIntoParent(LatchedPath&) not implemented");
 }
 
 //returns whether or not it successfully deleted
