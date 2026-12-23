@@ -20,6 +20,8 @@
 #include <variant> 
 #include <string>
 #include <concepts> 
+#include <memory>
+#include <shared_mutex>
 
 /*
 has access to:
@@ -74,8 +76,11 @@ public:
 	          uint32_t key_col_idx, TypeId key_type_id = TypeId::NUMERIC, uint8_t key_width = 8)
 	    : root_page_id(root_page_id), key_type_id_(key_type_id),
 	      key_width_(key_width), schema_(schema), key_col_idx_(key_col_idx) {}
+	    // TODO: height_ starts at 0 (root is a leaf); wrong when opening an existing tree whose
+	    // root is internal. Derive it by walking down from the root until height_ is persisted.
 	void init(std::shared_ptr<BufferPoolManager> bpm){ this->bpm_ = bpm; }
 	bool insert(uint8_t* record, uint16_t len);
+	bool concurrentInsert(uint8_t* record, uint16_t len); //latch-crabbing insert, see index/latch_crabbing.md
 	bool remove(Key key);
 	std::pair<uint8_t*, uint16_t> get(Key target);
     BPlusTreeIterator scan(Key start, Key end);
@@ -92,9 +97,19 @@ private:
 	friend struct BPlusTreeTestAccess;
 
 	Key extractKey(const uint8_t *record, uint16_t len) const;
+
+	struct ChildRef {
+	    slot_id_t child_slot_in_parent;  // 2j+1; the key for this child is at 2j
+	    page_id_t child;                 // the page id stored in that slot
+	};
+	ChildRef childFor(const SlottedPageView& node, const Key& key) const;  // keys [1, n), key 0 = -inf
+	slot_id_t leafLowerBound(const SlottedPageView& leaf, const Key& key) const;  // tombstone-aware
     FindRecordMetadata findRecord(Key target);
         //use in insert(): needs BTStack
         //use in remove(): needs slot_id_x
+
+	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified
+	void insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len);
 
 	page_id_t splitChild(BTStack bt_stack, Key child); //returns new child
     page_id_t splitInternal(BTStack bt_stack, Key internal); //returns new internal
@@ -111,6 +126,9 @@ private:
 		//take stuff in child, give to siblings (sibling pointers!)
 		//remember to update parent keys (strict min-key)
 	uint32_t root_page_id;
+	// guards root_page_id and height_; heap-held so BPlusTree stays movable (MakeTree returns by value)
+	std::unique_ptr<std::shared_mutex> root_latch_ = std::make_unique<std::shared_mutex>();
+	uint32_t height_ = 0;  // 0 = root is a leaf; bumped by splitRoot under exclusive root_latch_
 	TypeId key_type_id_ = TypeId::NUMERIC;
 	uint8_t key_width_ = 8;
 	const Schema* schema_;

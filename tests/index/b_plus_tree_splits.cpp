@@ -299,7 +299,8 @@ TEST_F(BPlusTreeSplitTest, SplitInternalWithGrandparentInsertsSeparatorThereInst
 // insertIntoParent — parent has room (no recursive split)
 // ============================================================================
 
-TEST_F(BPlusTreeSplitTest, InsertIntoParentInsertsAtFrontWhenSeparatorIsSmallestSoFar) {
+// key 0 is -inf, so even the smallest separator lands at pair 1, never pair 0
+TEST_F(BPlusTreeSplitTest, InsertIntoParentNeverDisplacesKeyZeroWhenSeparatorIsSmallestSoFar) {
     page_id_t parent = BuildInternalPage({{10, 700}, {30, 701}});
     BPlusTree tree = MakeTree(parent);
 
@@ -308,10 +309,12 @@ TEST_F(BPlusTreeSplitTest, InsertIntoParentInsertsAtFrontWhenSeparatorIsSmallest
     auto buf = ReadPage(parent);
     SlottedPage page(buf.data());
     ASSERT_EQ(page.getSlotCount(), 6);
-    EXPECT_EQ(ReadInternalKey(page, 0), 5);
-    EXPECT_EQ(ReadChildPageId(page, 1), 800);
-    EXPECT_EQ(ReadInternalKey(page, 2), 10);
+    EXPECT_EQ(ReadInternalKey(page, 0), 10);   // -inf placeholder, untouched
+    EXPECT_EQ(ReadChildPageId(page, 1), 700);
+    EXPECT_EQ(ReadInternalKey(page, 2), 5);
+    EXPECT_EQ(ReadChildPageId(page, 3), 800);
     EXPECT_EQ(ReadInternalKey(page, 4), 30);
+    EXPECT_EQ(ReadChildPageId(page, 5), 701);
 }
 
 TEST_F(BPlusTreeSplitTest, InsertIntoParentInsertsInMiddleWhenSeparatorFallsBetweenExistingKeys) {
