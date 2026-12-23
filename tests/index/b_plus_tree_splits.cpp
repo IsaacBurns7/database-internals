@@ -1,8 +1,13 @@
 #include "b_plus_tree_test_util.h"
 
-// Tests for BPlusTree's split machinery. Only splitRoot is covered for now; the
-// old BTStack-based split tests were removed with those functions. These are
-// all private — reached only through BPlusTreeTestAccess (see b_plus_tree_test_util.h).
+// Tests for BPlusTree's split machinery: splitRoot directly, and leaf/internal
+// splits end to end through insert(). Private members are reached only through
+// BPlusTreeTestAccess (see b_plus_tree_test_util.h).
+
+#include <algorithm>
+#include <climits>
+#include <numeric>
+#include <random>
 
 class BPlusTreeSplitTest : public BPlusTreeTest {};
 
@@ -44,4 +49,160 @@ TEST_F(BPlusTreeSplitTest, SplitRootOverInternalLeftChildStoresSeparatorAsKeyZer
     EXPECT_EQ(ReadChildPageId(root, 1), left_internal);
     EXPECT_EQ(ReadInternalKey(root, 2), 100);
     EXPECT_EQ(ReadChildPageId(root, 3), right_internal);
+}
+
+// ============================================================================
+// insert — end to end, forcing leaf and internal splits
+// ============================================================================
+
+class BPlusTreeInsertTest : public BPlusTreeTest {
+protected:
+    void SetUp() override {
+        BPlusTreeTest::SetUp();
+        // Big enough that nothing is evicted: sidesteps the open BPM pin-count bug
+        // (pages reloaded from disk never become evictable).
+        bpm_ = std::make_shared<BufferPoolManager>(kBigPoolFrames, dm_);
+    }
+
+    auto MakeEmptyTree() -> BPlusTree { return MakeTree(BuildLeafPage({})); }
+
+    static void InsertKey(BPlusTree& tree, int64_t id) {
+        auto rec = MakeRecord(id, id * 10);
+        ASSERT_TRUE(tree.insert(rec.data(), static_cast<uint16_t>(rec.size()))) << "id " << id;
+    }
+
+    // every key is found by get() with its own value
+    static void ExpectAllFound(BPlusTree& tree, const std::vector<int64_t>& ids) {
+        for (int64_t id : ids) {
+            auto [bytes, len] = tree.get(MakeKey(id));
+            ASSERT_NE(bytes, nullptr) << "id " << id;
+            ASSERT_EQ(len, 16);
+            int64_t got_id = 0, got_value = 0;
+            std::memcpy(&got_id, bytes, 8);
+            std::memcpy(&got_value, bytes + 8, 8);
+            delete[] bytes;
+            EXPECT_EQ(got_id, id);
+            EXPECT_EQ(got_value, id * 10);
+        }
+    }
+
+    // a full scan walks the sibling-linked leaves in ascending key order
+    static void ExpectScanAscending(BPlusTree& tree, std::vector<int64_t> ids) {
+        std::sort(ids.begin(), ids.end());
+        const int64_t lo = LLONG_MIN, hi = LLONG_MAX;  // MakeKey keeps a pointer: must outlive the scan
+        auto it = tree.scan(MakeKey(lo), MakeKey(hi));
+        size_t i = 0;
+        while (auto rec = it.Next()) {
+            ASSERT_LT(i, ids.size());
+            int64_t got_id = 0;
+            std::memcpy(&got_id, rec->first, 8);
+            EXPECT_EQ(got_id, ids[i]);
+            ++i;
+        }
+        EXPECT_EQ(i, ids.size());
+    }
+
+    static constexpr size_t kBigPoolFrames = 2048;
+};
+
+TEST_F(BPlusTreeInsertTest, InsertIntoEmptyLeafRootWithoutSplitting) {
+    BPlusTree tree = MakeEmptyTree();
+    page_id_t root = BPlusTreeTestAccess::GetRootPageId(tree);
+    std::vector<int64_t> ids{30, 10, 20};
+    for (int64_t id : ids) InsertKey(tree, id);
+
+    EXPECT_EQ(BPlusTreeTestAccess::GetRootPageId(tree), root);
+    EXPECT_EQ(BPlusTreeTestAccess::GetHeight(tree), 0u);
+    ExpectAllFound(tree, ids);
+    ExpectScanAscending(tree, ids);
+}
+
+TEST_F(BPlusTreeInsertTest, RejectsRecordLargerThanMaxRecordSize) {
+    BPlusTree tree = MakeEmptyTree();
+    std::vector<uint8_t> rec(PAGE_SIZE / 2, 0);  // well over a quarter page
+    EXPECT_FALSE(tree.insert(rec.data(), static_cast<uint16_t>(rec.size())));
+}
+
+TEST_F(BPlusTreeInsertTest, FillingRootLeafSplitsItIntoNewInternalRoot) {
+    BPlusTree tree = MakeEmptyTree();
+    page_id_t old_root = BPlusTreeTestAccess::GetRootPageId(tree);
+    std::vector<int64_t> ids;
+    for (int64_t id = 0; BPlusTreeTestAccess::GetHeight(tree) == 0; ++id) {
+        ASSERT_LT(id, 10000) << "root leaf never split";
+        InsertKey(tree, id);
+        ids.push_back(id);
+    }
+
+    EXPECT_EQ(BPlusTreeTestAccess::GetHeight(tree), 1u);
+    page_id_t new_root = BPlusTreeTestAccess::GetRootPageId(tree);
+    EXPECT_NE(new_root, old_root);
+    auto buf = ReadPage(new_root);
+    SlottedPage root(buf.data());
+    EXPECT_EQ(root.getPageType(), SlottedPageType::INTERNAL_PAGE);
+    ASSERT_EQ(root.getSlotCount(), 4);
+    EXPECT_EQ(ReadChildPageId(root, 1), old_root);  // old root stays as the left leaf
+    ExpectAllFound(tree, ids);
+    ExpectScanAscending(tree, ids);
+}
+
+// ascending inserts always split the rightmost leaf
+TEST_F(BPlusTreeInsertTest, AscendingInsertsSplitManyLeaves) {
+    BPlusTree tree = MakeEmptyTree();
+    std::vector<int64_t> ids(3000);
+    std::iota(ids.begin(), ids.end(), 0);
+    for (int64_t id : ids) InsertKey(tree, id);
+
+    EXPECT_EQ(BPlusTreeTestAccess::GetHeight(tree), 1u);
+    ExpectAllFound(tree, ids);
+    ExpectScanAscending(tree, ids);
+}
+
+// descending inserts always split the leftmost leaf, routed through key 0 = -inf
+TEST_F(BPlusTreeInsertTest, DescendingInsertsSplitManyLeaves) {
+    BPlusTree tree = MakeEmptyTree();
+    std::vector<int64_t> ids(3000);
+    std::iota(ids.rbegin(), ids.rend(), 0);
+    for (int64_t id : ids) InsertKey(tree, id);
+
+    EXPECT_EQ(BPlusTreeTestAccess::GetHeight(tree), 1u);
+    ExpectAllFound(tree, ids);
+    ExpectScanAscending(tree, ids);
+}
+
+// shuffled inserts split leaves in the middle of the key range
+TEST_F(BPlusTreeInsertTest, ShuffledInsertsSplitManyLeaves) {
+    BPlusTree tree = MakeEmptyTree();
+    std::vector<int64_t> ids(3000);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::shuffle(ids.begin(), ids.end(), std::mt19937(42));
+    for (int64_t id : ids) InsertKey(tree, id);
+
+    EXPECT_EQ(BPlusTreeTestAccess::GetHeight(tree), 1u);
+    ExpectAllFound(tree, ids);
+    ExpectScanAscending(tree, ids);
+}
+
+// enough leaves that the internal root itself fills and splits
+TEST_F(BPlusTreeInsertTest, FillingInternalRootSplitsItIntoNewRoot) {
+    BPlusTree tree = MakeEmptyTree();
+    std::vector<int64_t> ids;
+    for (int64_t id = 0; BPlusTreeTestAccess::GetHeight(tree) < 2; ++id) {
+        ASSERT_LT(id, 200000) << "internal root never split";
+        InsertKey(tree, id);
+        ids.push_back(id);
+    }
+    // keep going so both halves of the split internal node take inserts and split leaves:
+    // negative ids land under the left half, ids past the last one under the right half
+    std::vector<int64_t> more;
+    int64_t next = ids.back() + 1;
+    for (int64_t i = 1; i <= 2000; ++i) {
+        more.push_back(-i);
+        more.push_back(next++);
+    }
+    for (int64_t id : more) InsertKey(tree, id);
+    ids.insert(ids.end(), more.begin(), more.end());
+
+    EXPECT_EQ(BPlusTreeTestAccess::GetHeight(tree), 2u);
+    ExpectAllFound(tree, ids);
+    ExpectScanAscending(tree, ids);
 }

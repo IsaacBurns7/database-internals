@@ -201,15 +201,15 @@ private:
  *       from recurring when a real heap table is built. insertRecord() and
  *       insertRecordAt() living side by side is the first step toward this.
  *
- * (5) BULK / APPEND-SORTED FAST PATH for splitChild()
+ * (5) BULK / APPEND-SORTED FAST PATH for BPlusTree::splitLeaf() / splitInternal()
  *     Change: an insertSortedRange()-style bulk op for filling a freshly
  *       initialized (empty) page with records already in ascending key
  *       order. On an empty page, appending in order and inserting in sorted
  *       position are the same thing, so no per-record shifting is needed.
  *     Invariant: none new. It's a fast path for a case (1) already handles.
- *     When it matters: performance only. If splitChild() filled the new
+ *     When it matters: performance only. If a split filled the new
  *       page with insertRecordAt() one record at a time, each insert could
- *       shift, making a split O(n^2). Today splitChild() uses insertRecord()
+ *       shift, making a split O(n^2). Today splitLeaf()/splitInternal() use insertRecord()
  *       (append) on the empty page, which is already O(n) per split, so this
  *       is only needed if that path changes. The per-record deleteRecord()
  *       on the old page leaves tombstones that a bulk op could also avoid.

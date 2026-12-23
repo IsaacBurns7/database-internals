@@ -2,7 +2,7 @@
 
 // Shared fixture + friend accessor for BPlusTree tests, split across:
 //   - tests/index/b_plus_tree.cpp          (extractKey, findRecord)
-//   - tests/index/b_plus_tree_splits.cpp   (splitRoot)
+//   - tests/index/b_plus_tree_splits.cpp   (splitRoot, end-to-end insert)
 // One accessor struct instead of one per file: BPlusTree only declares
 // `friend struct BPlusTreeTestAccess;` once, and both TUs including this
 // header get an identical (ODR-safe) definition of it.
@@ -49,6 +49,9 @@ struct BPlusTreeTestAccess {
     }
     static auto GetRootPageId(const BPlusTree& tree) -> page_id_t {
         return tree.root_page_id;
+    }
+    static auto GetHeight(const BPlusTree& tree) -> uint32_t {
+        return tree.height_;
     }
 };
 
