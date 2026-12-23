@@ -108,6 +108,7 @@ private:
         //use in insert(): needs BTStack
         //use in remove(): needs slot_id_x
 
+	bool tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len);
 	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified
 	void insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len);
 

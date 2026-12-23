@@ -171,12 +171,36 @@ bool BPlusTree::concurrentInsert(uint8_t* record, uint16_t len){
     return true;
 }
 
-// TODO: read-crab down, write-latch only the leaf (latch_crabbing.md Step 3)
-// TODO(root latch): shared root_latch_ to read root_page_id/height_
+// false = leaf full, page left unmodified (insertRecordAt checks space before writing)
+bool BPlusTree::tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len){
+    slot_id_t pos = leafLowerBound(SlottedPageView(leaf.GetData()), key);
+    return SlottedPage(leaf.GetDataMut())
+        .insertRecordAt(pos, reinterpret_cast<const char*>(rec), len).has_value();
+}
+
+// read-crab down, write-latch only the leaf (latch_crabbing.md Step 3)
 bool BPlusTree::insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len){
-    (void)key; (void)rec; (void)len;
-    assert(false && "insertOptimistic not implemented");
-    return false;
+    std::shared_lock root_lock(*root_latch_);
+    page_id_t pid = root_page_id;
+    uint32_t levels = height_;
+
+    // guard ctors latch the page, so the root is latched before root_lock drops
+    if(levels == 0){  // root is the leaf
+        WritePageGuard leaf = bpm_->WritePage(pid, AccessType::Index);
+        root_lock.unlock();
+        return tryInsertIntoLeaf(leaf, key, rec, len);
+    }
+
+    ReadPageGuard node = bpm_->ReadPage(pid, AccessType::Lookup);
+    root_lock.unlock();
+    for(uint32_t level = levels; level > 1; --level){
+        page_id_t child = childFor(SlottedPageView(node.GetData()), key).child;
+        node = bpm_->ReadPage(child, AccessType::Lookup);  // child latched before parent drops
+    }
+    page_id_t leaf_id = childFor(SlottedPageView(node.GetData()), key).child;
+    WritePageGuard leaf = bpm_->WritePage(leaf_id, AccessType::Index);
+    node.Drop();
+    return tryInsertIntoLeaf(leaf, key, rec, len);
 }
 
 // TODO: write-crab down, release ancestors when a child is safe (latch_crabbing.md Step 4)
