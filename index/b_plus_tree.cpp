@@ -479,15 +479,9 @@ page_id_t BPlusTree::splitInternal(BTStack bt_stack, Key internal){
 // Builds a fresh two-child internal root over {left_child_id, right_child_id}
 // and repoints the tree at it.
 //
-// The new root's key 0 is -inf for routing, so its value doesn't matter;
-// left_child_id's slot-0 key is stored there as a placeholder.
+// The new root's key 0 is -inf for routing, so separator_key is stored there as a
+// placeholder. Doesn't read left_child_id: the pessimistic insert may still hold it.
 page_id_t BPlusTree::splitRoot(page_id_t left_child_id, Key separator_key, page_id_t right_child_id){
-    // left_guard stays held until new_root is written: left_min_key points into it
-    ReadPageGuard left_guard = bpm_->ReadPage(left_child_id, AccessType::Index);
-    SlottedPageView left_page(left_guard.GetData());
-    auto [min_bytes, min_len] = left_page.getRecord(0);
-    Key left_min_key = extractKey(reinterpret_cast<const uint8_t*>(min_bytes), min_len);
-
     page_id_t new_root_id = bpm_->NewPage();
     WritePageGuard new_root_guard = bpm_->WritePage(new_root_id, AccessType::Index);
     SlottedPage new_root(new_root_guard.GetDataMut());
@@ -496,7 +490,7 @@ page_id_t BPlusTree::splitRoot(page_id_t left_child_id, Key separator_key, page_
     // Fresh empty page, records inserted in already-ascending order — append
     // is equivalent to a sorted insert here, no Slot[] shifting needed (see
     // SlottedPage's BULK/APPEND-SORTED FAST PATH note).
-    new_root.insertRecord(reinterpret_cast<const char*>(left_min_key.GetData()), left_min_key.GetSize());
+    new_root.insertRecord(reinterpret_cast<const char*>(separator_key.GetData()), separator_key.GetSize());  // key 0 placeholder
     new_root.insertRecord(reinterpret_cast<const char*>(&left_child_id), sizeof(left_child_id));
     new_root.insertRecord(reinterpret_cast<const char*>(separator_key.GetData()), separator_key.GetSize());
     new_root.insertRecord(reinterpret_cast<const char*>(&right_child_id), sizeof(right_child_id));

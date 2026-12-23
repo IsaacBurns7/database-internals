@@ -53,13 +53,13 @@ TEST_F(BPlusTreeSplitTest, SplitRootBuildsTwoChildInternalRootOverLeafLeftChild)
     SlottedPage root(buf.data());
     EXPECT_EQ(root.getPageType(), SlottedPageType::INTERNAL_PAGE);
     ASSERT_EQ(root.getSlotCount(), 4);
-    EXPECT_EQ(ReadInternalKey(root, 0), 10);  // left_leaf's own min key, not the separator
+    EXPECT_EQ(ReadInternalKey(root, 0), 100);  // -inf placeholder: copy of the separator
     EXPECT_EQ(ReadChildPageId(root, 1), left_leaf);
     EXPECT_EQ(ReadInternalKey(root, 2), 100);
     EXPECT_EQ(ReadChildPageId(root, 3), right_leaf);
 }
 
-TEST_F(BPlusTreeSplitTest, SplitRootDerivesLeftMinKeyFromInternalLeftChildsOwnSlotZero) {
+TEST_F(BPlusTreeSplitTest, SplitRootOverInternalLeftChildStoresSeparatorAsKeyZeroPlaceholder) {
     page_id_t left_internal = BuildInternalPage({{5, 900}, {50, 901}});
     page_id_t right_internal = BuildInternalPage({{200, 902}});
     BPlusTree tree = MakeTree(left_internal);
@@ -69,9 +69,8 @@ TEST_F(BPlusTreeSplitTest, SplitRootDerivesLeftMinKeyFromInternalLeftChildsOwnSl
     auto buf = ReadPage(new_root_id);
     SlottedPage root(buf.data());
     ASSERT_EQ(root.getSlotCount(), 4);
-    // No walk down to a leaf needed: left_internal's own slot 0 key (5) IS
-    // the subtree's min under strict min-key, by induction.
-    EXPECT_EQ(ReadInternalKey(root, 0), 5);
+    // key 0 is -inf, so splitRoot never reads left_internal (whose slot-0 key is 5)
+    EXPECT_EQ(ReadInternalKey(root, 0), 100);
     EXPECT_EQ(ReadChildPageId(root, 1), left_internal);
     EXPECT_EQ(ReadInternalKey(root, 2), 100);
     EXPECT_EQ(ReadChildPageId(root, 3), right_internal);
@@ -109,7 +108,7 @@ TEST_F(BPlusTreeSplitTest, SplitChildAtRootHalvesRecordsAndBuildsNewRoot) {
     auto root_buf = ReadPage(new_root);
     SlottedPage root(root_buf.data());
     ASSERT_EQ(root.getSlotCount(), 4);
-    EXPECT_EQ(ReadInternalKey(root, 0), 10);
+    EXPECT_EQ(ReadInternalKey(root, 0), 40);  // -inf placeholder: copy of the separator
     EXPECT_EQ(ReadChildPageId(root, 1), leaf);
     EXPECT_EQ(ReadInternalKey(root, 2), 40);  // pivot key, copied up (leaf split)
     EXPECT_EQ(ReadChildPageId(root, 3), fresh);
@@ -260,7 +259,7 @@ TEST_F(BPlusTreeSplitTest, SplitInternalAtRootBuildsNewRootOverTwoInternalNodes)
     auto root_buf = ReadPage(new_root);
     SlottedPage root_page(root_buf.data());
     ASSERT_EQ(root_page.getSlotCount(), 4);
-    EXPECT_EQ(ReadInternalKey(root_page, 0), 0);  // mid's own min key
+    EXPECT_EQ(ReadInternalKey(root_page, 0), 30);  // -inf placeholder: copy of the separator
     EXPECT_EQ(ReadChildPageId(root_page, 1), mid);
     EXPECT_EQ(ReadInternalKey(root_page, 2), 30);  // separator, copied up AND kept in fresh
     EXPECT_EQ(ReadChildPageId(root_page, 3), fresh);
@@ -377,7 +376,7 @@ TEST_F(BPlusTreeSplitTest, InsertIntoParentSplitsFullParentAndKeepsSeparatorInOr
     auto root_buf = ReadPage(new_root);
     SlottedPage root_page(root_buf.data());
     ASSERT_EQ(root_page.getSlotCount(), 4);
-    EXPECT_EQ(ReadInternalKey(root_page, 0), entries[0].first);
+    EXPECT_EQ(ReadInternalKey(root_page, 0), entries[pivot_key_idx].first);  // -inf placeholder
     EXPECT_EQ(ReadChildPageId(root_page, 1), full_parent);
     EXPECT_EQ(ReadInternalKey(root_page, 2), entries[pivot_key_idx].first);
     page_id_t fresh = ReadChildPageId(root_page, 3);
