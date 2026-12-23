@@ -54,7 +54,7 @@ struct Breadcrumb {
 };
 using BTStack = std::vector<Breadcrumb>;
 
-// a write-latched page on the pessimistic insert path (latch_crabbing.md Step 4)
+// a write-latched page on the pessimistic insert path
 struct LatchedCrumb {
     WritePageGuard guard;
     slot_id_t child_slot_in_parent;  // slot in this page we descended through; unused for the leaf
@@ -74,7 +74,7 @@ struct LatchedPath {
     }
 };
 
-// one page split under already-held latches (latch_crabbing.md Step 5)
+// one page split under already-held latches
 struct SplitResult {
     page_id_t right_id;
     WritePageGuard right;                // fresh page; nobody else can reach it yet
@@ -109,8 +109,7 @@ public:
 	    // TODO: height_ starts at 0 (root is a leaf); wrong when opening an existing tree whose
 	    // root is internal. Derive it by walking down from the root until height_ is persisted.
 	void init(std::shared_ptr<BufferPoolManager> bpm){ this->bpm_ = bpm; }
-	bool insert(uint8_t* record, uint16_t len);
-	bool concurrentInsert(uint8_t* record, uint16_t len); //latch-crabbing insert, see index/latch_crabbing.md
+	bool insert(uint8_t* record, uint16_t len); //latch crabbing: optimistic, then pessimistic
 	bool remove(Key key);
 	std::pair<uint8_t*, uint16_t> get(Key target);
     BPlusTreeIterator scan(Key start, Key end);
@@ -135,28 +134,21 @@ private:
 	ChildRef childFor(const SlottedPageView& node, const Key& key) const;  // keys [1, n), key 0 = -inf
 	slot_id_t leafLowerBound(const SlottedPageView& leaf, const Key& key) const;  // tombstone-aware
     FindRecordMetadata findRecord(Key target);
-        //use in insert(): needs BTStack
-        //use in remove(): needs slot_id_x
+        //used by get(), remove(), scan()
 
 	bool tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len);
 	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified
 	void insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len);
 	uint16_t maxPairSize() const;  // largest (key, child) pair an internal page may need to absorb
-	// Step 5: split one already-latched page; parent wiring is insertIntoParent's job
+	// split one already-latched page; parent wiring is insertIntoParent's job
 	SplitResult splitLeaf(WritePageGuard& leaf);
 	SplitResult splitInternal(WritePageGuard& node);
 	void insertIntoParent(LatchedPath& path, const Key& sep, page_id_t right_id);
 	void insertPair(WritePageGuard& node, slot_id_t key_slot, const Key& sep, page_id_t child);  // asserts both inserts fit
 	uint16_t pairSize(const Key& sep) const;
-
-	page_id_t splitChild(BTStack bt_stack, Key child); //returns new child
-    page_id_t splitInternal(BTStack bt_stack, Key internal); //returns new internal
-    void insertIntoParent(BTStack bt_stack, Key separator_key, page_id_t new_right_page_id);
-        //shared tail of splitChild/splitInternal: wires (separator_key, new_right_page_id)
-        //into bt_stack.back()'s page, recursively splitting it first if needed
     page_id_t splitRoot(page_id_t left_child_id, Key separator_key, page_id_t right_child_id);
-        //called when bt_stack was empty — left_child_id (leaf or internal) WAS root_page_id.
-        //builds a fresh 2-child internal root and repoints root_page_id at it
+        //called when the node that split was the root: builds a fresh 2-child
+        //internal root and repoints root_page_id at it
 	void merge(page_id_t parent_node, BTStack bt_stack, Key left_child); //could also input right child
 		//take nodes left_child and left_child+1=right_child, and put keys into left_child. destroy right_child
 		//remember to delete right_child key, shouldn't affect left_child key(strict min-key)

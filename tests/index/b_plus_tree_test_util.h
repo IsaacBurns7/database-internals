@@ -2,8 +2,7 @@
 
 // Shared fixture + friend accessor for BPlusTree tests, split across:
 //   - tests/index/b_plus_tree.cpp          (extractKey, findRecord)
-//   - tests/index/b_plus_tree_splits.cpp   (splitChild, splitInternal,
-//                                            splitRoot, insertIntoParent)
+//   - tests/index/b_plus_tree_splits.cpp   (splitRoot)
 // One accessor struct instead of one per file: BPlusTree only declares
 // `friend struct BPlusTreeTestAccess;` once, and both TUs including this
 // header get an identical (ODR-safe) definition of it.
@@ -44,19 +43,9 @@ struct BPlusTreeTestAccess {
     static auto FindRecord(BPlusTree& tree, Key target) -> FindRecordMetadata {
         return tree.findRecord(target);
     }
-    static auto SplitChild(BPlusTree& tree, BTStack bt_stack, Key child) -> page_id_t {
-        return tree.splitChild(bt_stack, child);
-    }
-    static auto SplitInternal(BPlusTree& tree, BTStack bt_stack, Key internal) -> page_id_t {
-        return tree.splitInternal(bt_stack, internal);
-    }
     static auto SplitRoot(BPlusTree& tree, page_id_t left_child_id, Key separator_key,
                           page_id_t right_child_id) -> page_id_t {
         return tree.splitRoot(left_child_id, separator_key, right_child_id);
-    }
-    static auto InsertIntoParent(BPlusTree& tree, BTStack bt_stack, Key separator_key,
-                                 page_id_t new_right_page_id) -> void {
-        tree.insertIntoParent(bt_stack, separator_key, new_right_page_id);
     }
     static auto GetRootPageId(const BPlusTree& tree) -> page_id_t {
         return tree.root_page_id;

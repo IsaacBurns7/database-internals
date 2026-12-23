@@ -1,6 +1,6 @@
 # Latch crabbing: problems outside `insert`
 
-Latch crabbing for insert is implemented (`concurrentInsert`: `insertOptimistic`,
+Latch crabbing for insert is implemented (`insert`: `insertOptimistic`,
 then `insertPessimistic`) but not yet tested. These problems remain outside it. All of them are to
 be done later.
 
