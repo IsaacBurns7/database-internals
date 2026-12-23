@@ -3,7 +3,6 @@
 #include "type/schema.h"
 
 #include <cassert>
-#include <cstdlib>
 #include <cstring>
 
 /*
