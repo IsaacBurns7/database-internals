@@ -142,8 +142,12 @@ private:
 	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified
 	void insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len);
 	uint16_t maxPairSize() const;  // largest (key, child) pair an internal page may need to absorb
-	SplitResult splitLeaf(WritePageGuard& leaf);  // Step 5
-	void insertIntoParent(LatchedPath& path, const Key& sep, page_id_t right_id);  // Step 5
+	// Step 5: split one already-latched page; parent wiring is insertIntoParent's job
+	SplitResult splitLeaf(WritePageGuard& leaf);
+	SplitResult splitInternal(WritePageGuard& node);
+	void insertIntoParent(LatchedPath& path, const Key& sep, page_id_t right_id);
+	void insertPair(WritePageGuard& node, slot_id_t key_slot, const Key& sep, page_id_t child);  // asserts both inserts fit
+	uint16_t pairSize(const Key& sep) const;
 
 	page_id_t splitChild(BTStack bt_stack, Key child); //returns new child
     page_id_t splitInternal(BTStack bt_stack, Key internal); //returns new internal

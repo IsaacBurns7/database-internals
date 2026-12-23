@@ -244,19 +244,6 @@ void BPlusTree::insertPessimistic(const Key& key, const uint8_t* rec, uint16_t l
     insertIntoParent(path, s.separator, s.right_id);
 }
 
-// TODO: today's splitChild body minus findRecord/parent wiring (latch_crabbing.md Step 5)
-SplitResult BPlusTree::splitLeaf(WritePageGuard& leaf){
-    (void)leaf;
-    assert(false && "splitLeaf not implemented");
-    std::abort();
-}
-
-// TODO: wire the separator into path's parent, splitting upward (latch_crabbing.md Step 5)
-void BPlusTree::insertIntoParent(LatchedPath& path, const Key& sep, page_id_t right_id){
-    (void)path; (void)sep; (void)right_id;
-    assert(false && "insertIntoParent(LatchedPath&) not implemented");
-}
-
 //returns whether or not it successfully deleted
 // TODO(root latch): findRecord+re-latch race; switch to Step 3 descent under shared root_latch_
 bool BPlusTree::remove(Key key){
@@ -514,8 +501,9 @@ page_id_t BPlusTree::splitRoot(page_id_t left_child_id, Key separator_key, page_
     new_root.insertRecord(reinterpret_cast<const char*>(separator_key.GetData()), separator_key.GetSize());
     new_root.insertRecord(reinterpret_cast<const char*>(&right_child_id), sizeof(right_child_id));
 
-    // TODO(root latch): caller must hold exclusive root_latch_; also ++height_ here
+    // TODO(root latch): caller must hold exclusive root_latch_
     root_page_id = new_root_id;
+    ++height_;
     //root_page_id itself isn't persisted anywhere on disk yet (DiskManager's
     //GlobalMetadata has a root_page_id field but no setter) — a process
     //restart still loses the root pointer. Out of scope here.
@@ -588,6 +576,126 @@ void BPlusTree::insertIntoParent(BTStack bt_stack, Key separator_key, page_id_t 
     parent_page.insertRecordAt(logical_pos, reinterpret_cast<const char*>(separator_key.GetData()), separator_key.GetSize());
     parent_page.insertRecordAt(static_cast<slot_id_t>(logical_pos + 1),
                                 reinterpret_cast<const char*>(&new_right_page_id), sizeof(new_right_page_id));
+}
+
+// ============================================================================
+// Splits under already-held latches (latch_crabbing.md Step 5)
+// ============================================================================
+
+// space one (key, child) pair needs; see the canFit TODO on insertPessimistic
+uint16_t BPlusTree::pairSize(const Key& sep) const {
+    return static_cast<uint16_t>(sep.GetSize() + sizeof(page_id_t) + 2 * sizeof(Slot));
+}
+
+// key at key_slot, child at key_slot + 1; caller checked the room
+void BPlusTree::insertPair(WritePageGuard& node, slot_id_t key_slot, const Key& sep, page_id_t child){
+    SlottedPage page(node.GetDataMut());
+    auto key_at = page.insertRecordAt(key_slot, reinterpret_cast<const char*>(sep.GetData()), sep.GetSize());
+    assert(key_at.has_value() && "insertPair: key didn't fit");
+    auto child_at = page.insertRecordAt(static_cast<slot_id_t>(key_slot + 1),
+                                        reinterpret_cast<const char*>(&child), sizeof(child));
+    assert(child_at.has_value() && "insertPair: child didn't fit");
+    (void)key_at; (void)child_at;
+}
+
+// splitChild's body minus findRecord and parent wiring. Separator is copied up.
+SplitResult BPlusTree::splitLeaf(WritePageGuard& leaf){
+    page_id_t leaf_id = leaf.GetPageId();
+    page_id_t fresh_id = bpm_->NewPage();
+    WritePageGuard fresh = bpm_->WritePage(fresh_id, AccessType::Index);  // unreachable, can't deadlock
+
+    SlottedPage leaf_page(leaf.GetDataMut());
+    slot_id_t slot_count = leaf_page.getSlotCount();
+    slot_id_t pivot = slot_count / 2;
+    while(pivot < slot_count && leaf_page.getRecord(pivot).second == 0) pivot++;  // skip tombstones
+    assert(pivot < slot_count && "splitLeaf: no live record at or after midpoint");
+
+    page_id_t old_right_id = leaf_page.getRightSibling();
+    leaf_page.setRightSibling(fresh_id);
+
+    SlottedPage fresh_page(fresh.GetDataMut());
+    fresh_page.init(fresh_id, SlottedPageType::LEAF_PAGE);
+    fresh_page.setLeftSibling(leaf_id);
+    fresh_page.setRightSibling(old_right_id);
+    for(slot_id_t slot = pivot; slot < slot_count; ++slot){
+        auto [bytes, len] = leaf_page.getRecord(slot);
+        if(len == 0) continue;
+        fresh_page.insertRecord(bytes, len);
+        leaf_page.deleteRecord(slot);
+    }
+    leaf_page.compactify();
+
+    // left-to-right latch order (leaf, then its old right sibling) can't deadlock
+    if(old_right_id != INVALID_PAGE_ID){
+        WritePageGuard old_right = bpm_->WritePage(old_right_id, AccessType::Index);
+        SlottedPage(old_right.GetDataMut()).setLeftSibling(fresh_id);
+    }
+
+    auto [sep_bytes, sep_len] = fresh_page.getRecord(0);
+    std::vector<uint8_t> storage;
+    Key sep = ownedKey(extractKey(reinterpret_cast<const uint8_t*>(sep_bytes), sep_len),
+                       storage, key_type_id_, key_width_);
+    // moving storage keeps its heap buffer, so sep stays valid
+    return SplitResult{fresh_id, std::move(fresh), std::move(storage), sep, 0};
+}
+
+// splitInternal's body minus parent wiring. Pivot pair moves right; its key is copied up.
+SplitResult BPlusTree::splitInternal(WritePageGuard& node){
+    page_id_t fresh_id = bpm_->NewPage();
+    WritePageGuard fresh = bpm_->WritePage(fresh_id, AccessType::Index);
+
+    SlottedPage node_page(node.GetDataMut());
+    slot_id_t slot_count = node_page.getSlotCount();
+    slot_id_t num_keys = static_cast<slot_id_t>(slot_count / 2);
+    slot_id_t pivot_pair = static_cast<slot_id_t>(num_keys / 2);
+    slot_id_t pivot = static_cast<slot_id_t>(pivot_pair * 2);
+
+    SlottedPage fresh_page(fresh.GetDataMut());
+    fresh_page.init(fresh_id, SlottedPageType::INTERNAL_PAGE);
+    for(slot_id_t slot = pivot; slot < slot_count; ++slot){
+        auto [bytes, len] = node_page.getRecord(slot);
+        fresh_page.insertRecord(bytes, len);
+    }
+    for(slot_id_t j = pivot_pair; j < num_keys; ++j){
+        bool deleted = node_page.deletePair(j);
+        assert(deleted);
+        (void)deleted;
+    }
+    node_page.compactify();
+
+    auto [sep_bytes, sep_len] = fresh_page.getRecord(0);
+    std::vector<uint8_t> storage;
+    Key sep = ownedKey(extractKey(reinterpret_cast<const uint8_t*>(sep_bytes), sep_len),
+                       storage, key_type_id_, key_width_);
+    return SplitResult{fresh_id, std::move(fresh), std::move(storage), sep, pivot_pair};
+}
+
+// Wires (sep, right_id) into the parent of path.crumbs.back(), splitting upward as needed.
+// Every page touched is already latched in path, so nothing is looked up again.
+void BPlusTree::insertIntoParent(LatchedPath& path, const Key& sep, page_id_t right_id){
+    page_id_t left_id = path.crumbs.back().guard.GetPageId();
+    path.crumbs.pop_back();  // the child that just split
+
+    if(path.crumbs.empty()){
+        assert(path.root_lock.owns_lock());  // root was unsafe, so we never released it
+        splitRoot(left_id, sep, right_id);   // sets root_page_id, ++height_
+        return;
+    }
+
+    LatchedCrumb& parent = path.crumbs.back();
+    // new pair goes right after the child that split: no key search
+    slot_id_t key_slot = static_cast<slot_id_t>(parent.child_slot_in_parent + 1);
+    if(SlottedPageView(parent.guard.GetData()).getTotalFreeSpace() >= pairSize(sep)){
+        insertPair(parent.guard, key_slot, sep, right_id);
+        return;
+    }
+
+    SplitResult ps = splitInternal(parent.guard);
+    slot_id_t pivot_slot = static_cast<slot_id_t>(2 * ps.pivot_pair);
+    // key_slot == pivot_slot appends to the left node: sep < everything in the right node
+    if(key_slot <= pivot_slot) insertPair(parent.guard, key_slot, sep, right_id);
+    else insertPair(ps.right, static_cast<slot_id_t>(key_slot - pivot_slot), sep, right_id);
+    insertIntoParent(path, ps.separator, ps.right_id);  // parent is now path.crumbs.back()
 }
 
 //take nodes left_child and left_child+1=right_child, and put keys into left_child. destroy right_child
