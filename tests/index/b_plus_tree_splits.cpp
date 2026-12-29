@@ -69,7 +69,7 @@ protected:
 
     static void InsertKey(BPlusTree& tree, int64_t id) {
         auto rec = MakeRecord(id, id * 10);
-        ASSERT_TRUE(tree.insert(rec.data(), static_cast<uint16_t>(rec.size()))) << "id " << id;
+        ASSERT_EQ(tree.insert(rec.data(), static_cast<uint16_t>(rec.size())), InsertResult::Ok) << "id " << id;
     }
 
     // every key is found by get() with its own value
@@ -121,7 +121,7 @@ TEST_F(BPlusTreeInsertTest, InsertIntoEmptyLeafRootWithoutSplitting) {
 TEST_F(BPlusTreeInsertTest, RejectsRecordLargerThanMaxRecordSize) {
     BPlusTree tree = MakeEmptyTree();
     std::vector<uint8_t> rec(PAGE_SIZE / 2, 0);  // well over a quarter page
-    EXPECT_FALSE(tree.insert(rec.data(), static_cast<uint16_t>(rec.size())));
+    EXPECT_EQ(tree.insert(rec.data(), static_cast<uint16_t>(rec.size())), InsertResult::TooLarge);
 }
 
 TEST_F(BPlusTreeInsertTest, FillingRootLeafSplitsItIntoNewInternalRoot) {
@@ -261,7 +261,7 @@ TEST_F(BPlusTreeInsertTest, ConcurrentInsertsKeepEveryKey) {
             std::shuffle(mine.begin(), mine.end(), std::mt19937(w));
             for (int64_t id : mine) {
                 auto rec = MakeRecord(id, id * 10);
-                if (!tree.insert(rec.data(), static_cast<uint16_t>(rec.size()))) ++failed;
+                if (tree.insert(rec.data(), static_cast<uint16_t>(rec.size())) != InsertResult::Ok) ++failed;
             }
         });
     }
@@ -272,4 +272,70 @@ TEST_F(BPlusTreeInsertTest, ConcurrentInsertsKeepEveryKey) {
     std::iota(ids.begin(), ids.end(), 0);
     ExpectAllFound(tree, ids);
     ExpectScanAscending(tree, ids);  // also proves the sibling links survived the races
+}
+
+TEST_F(BPlusTreeInsertTest, DuplicateIsRejectedAndKeepsOriginalRecord) {
+    BPlusTree tree = MakeEmptyTree();
+    std::vector<int64_t> ids{10, 20, 30};
+    for (int64_t id : ids) InsertKey(tree, id);
+
+    for (int64_t id : ids) {
+        auto rec = MakeRecord(id, /*value=*/-1);
+        EXPECT_EQ(tree.insert(rec.data(), static_cast<uint16_t>(rec.size())), InsertResult::Duplicate);
+    }
+    ExpectAllFound(tree, ids);  // original values
+    ExpectScanAscending(tree, ids);
+}
+
+TEST_F(BPlusTreeInsertTest, DuplicateInFullLeafDoesNotSplit) {
+    BPlusTree tree = MakeEmptyTree();
+    page_id_t leaf = BPlusTreeTestAccess::GetRootPageId(tree);
+    std::vector<int64_t> ids;
+    auto is_full = [&] {
+        auto buf = ReadPage(leaf);
+        return !SlottedPageView(buf.data()).canFit(16);
+    };
+    for (int64_t id = 0; !is_full(); ++id) {
+        InsertKey(tree, id);
+        ids.push_back(id);
+    }
+
+    for (int64_t id : ids) {
+        auto rec = MakeRecord(id, /*value=*/-1);
+        ASSERT_EQ(tree.insert(rec.data(), static_cast<uint16_t>(rec.size())), InsertResult::Duplicate);
+    }
+    EXPECT_EQ(BPlusTreeTestAccess::GetHeight(tree), 0u);
+    ExpectAllFound(tree, ids);
+
+    InsertKey(tree, static_cast<int64_t>(ids.size()));  // the leaf really was full
+    EXPECT_EQ(BPlusTreeTestAccess::GetHeight(tree), 1u);
+}
+
+// every thread inserts every id: exactly one Ok per id, across splits
+TEST_F(BPlusTreeInsertTest, ConcurrentInsertsOfSameKeysSucceedOnce) {
+    constexpr int64_t kNumIds = 5000;
+    constexpr int kNumWriters = 4;
+    BPlusTree tree = MakeEmptyTree();
+
+    std::vector<std::atomic<int>> oks(kNumIds);
+    std::atomic<int64_t> duplicates{0};
+    std::vector<std::thread> writers;
+    for (int w = 0; w < kNumWriters; ++w) {
+        writers.emplace_back([&] {
+            for (int64_t id = 0; id < kNumIds; ++id) {
+                auto rec = MakeRecord(id, id * 10);
+                InsertResult result = tree.insert(rec.data(), static_cast<uint16_t>(rec.size()));
+                if (result == InsertResult::Ok) ++oks[id];
+                if (result == InsertResult::Duplicate) ++duplicates;
+            }
+        });
+    }
+    for (auto& writer : writers) writer.join();
+
+    for (int64_t id = 0; id < kNumIds; ++id) ASSERT_EQ(oks[id], 1) << "id " << id;
+    EXPECT_EQ(duplicates, kNumIds * (kNumWriters - 1));
+    std::vector<int64_t> ids(kNumIds);
+    std::iota(ids.begin(), ids.end(), 0);
+    ExpectAllFound(tree, ids);
+    ExpectScanAscending(tree, ids);
 }

@@ -16,7 +16,7 @@ protected:
 
     static auto Insert(BPlusTree& tree, int64_t id) -> bool {
         auto rec = MakeRecord(id, id * 10);
-        return tree.insert(rec.data(), static_cast<uint16_t>(rec.size()));
+        return tree.insert(rec.data(), static_cast<uint16_t>(rec.size())) == InsertResult::Ok;
     }
 
     static auto Contains(BPlusTree& tree, int64_t id) -> bool {
@@ -70,6 +70,7 @@ TEST_F(BPlusTreeRemoveTest, EmptiedLeafAcceptsInsertsAgain) {
     EXPECT_TRUE(tree.remove(MakeKey(20)));
     EXPECT_FALSE(tree.remove(MakeKey(10)));
     EXPECT_TRUE(Insert(tree, 20));
+    EXPECT_FALSE(Insert(tree, 20));  // live again, so now a duplicate
     EXPECT_TRUE(Contains(tree, 20));
 }
 

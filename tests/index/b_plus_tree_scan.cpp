@@ -15,7 +15,7 @@ protected:
 
     static void Insert(BPlusTree& tree, int64_t id) {
         auto rec = MakeRecord(id, id * 10);
-        EXPECT_TRUE(tree.insert(rec.data(), static_cast<uint16_t>(rec.size()))) << "id " << id;
+        EXPECT_EQ(tree.insert(rec.data(), static_cast<uint16_t>(rec.size())), InsertResult::Ok) << "id " << id;
     }
 
     // ids [0, num_ids) in steps of `step`

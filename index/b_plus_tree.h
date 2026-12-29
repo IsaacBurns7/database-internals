@@ -85,6 +85,9 @@ struct SplitResult {
 
 class BPlusTreeIterator;
 
+// TooLarge: the record is over kMaxRecordSize. Nothing is written unless Ok.
+enum class [[nodiscard]] InsertResult { Ok, Duplicate, TooLarge };
+
 class BPlusTree {
     //records are raw uint8_t* and interpreted via "Schema" interface
 	//uses sibling pointers + strict min-key
@@ -104,7 +107,9 @@ public:
 	    // TODO: height_ starts at 0 (root is a leaf); wrong when opening an existing tree whose
 	    // root is internal. Derive it by walking down from the root until height_ is persisted.
 	void init(std::shared_ptr<BufferPoolManager> bpm){ this->bpm_ = bpm; }
-	bool insert(uint8_t* record, uint16_t len); //latch crabbing: optimistic, then pessimistic
+	InsertResult insert(uint8_t* record, uint16_t len); //latch crabbing: optimistic, then pessimistic
+		// TODO: add update() (replace an existing key's record) and upsert() (insert or
+		// replace). A larger replacement may split the leaf, so both need a pessimistic path.
 	bool remove(Key key); //latch crabbing: optimistic only for now
 		// TODO(vacuum): remove() never merges, so leaves can end up sparse or empty. Add a
 		// vacuum pass that merges/rebalances underfull nodes and frees the emptied pages.
@@ -135,9 +140,10 @@ private:
 
 	ReadPageGuard readLatchLeaf(const Key& key);  // descent used by get() and scan()
 	WritePageGuard writeLatchLeaf(const Key& key);  // shared descent of the optimistic paths
-	bool tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len);
-	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified
-	void insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len);
+	// nullopt = leaf full, nothing modified
+	std::optional<InsertResult> tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len);
+	std::optional<InsertResult> insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //nullopt = leaf full
+	InsertResult insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len);
 	bool removeOptimistic(const Key& key); //false = key not found
 	uint16_t maxPairSize() const;  // record bytes of the largest (key, child) pair; canFit() adds the slots
 	// split one already-latched page; parent wiring is insertIntoParent's job

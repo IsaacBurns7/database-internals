@@ -122,11 +122,19 @@ slot_id_t BPlusTree::leafLowerBound(const SlottedPageView& leaf, const Key& key)
 	return (best < n) ? best : lo;
 }
 
-// false = leaf full, page left unmodified (insertRecordAt checks space before writing)
-bool BPlusTree::tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len){
-    slot_id_t pos = leafLowerBound(SlottedPageView(leaf.GetData()), key);
-    return SlottedPage(leaf.GetDataMut())
+// nullopt = leaf full, page left unmodified (insertRecordAt checks space before writing).
+// Checks for a duplicate first, so one in a full leaf never causes a split.
+std::optional<InsertResult> BPlusTree::tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len){
+    SlottedPageView view(leaf.GetData());
+    slot_id_t pos = leafLowerBound(view, key);
+    auto [bytes, found_len] = view.getRecord(pos);
+    if(found_len != 0 && key.Compare(extractKey(reinterpret_cast<const uint8_t*>(bytes), found_len)) == 0)
+        return InsertResult::Duplicate;
+
+    bool inserted = SlottedPage(leaf.GetDataMut())
         .insertRecordAt(pos, reinterpret_cast<const char*>(rec), len).has_value();
+    if(!inserted) return std::nullopt;
+    return InsertResult::Ok;
 }
 
 // Use the largest possible key, not this insert's: the separator coming up from a split
@@ -156,15 +164,11 @@ void BPlusTree::insertPair(WritePageGuard& node, slot_id_t key_slot, const Key& 
 // Public operations
 // ============================================================================
 
-//returns false if the record is larger than kMaxRecordSize
-// TODO(unique): reject duplicate keys. Check under the leaf's write latch, in both the
-//   optimistic and pessimistic paths, and let callers tell "duplicate" from "too large".
-bool BPlusTree::insert(uint8_t* record, uint16_t len){
-    if(len > kMaxRecordSize) return false;
+InsertResult BPlusTree::insert(uint8_t* record, uint16_t len){
+    if(len > kMaxRecordSize) return InsertResult::TooLarge;
     Key key = extractKey(record, len);
-    if(insertOptimistic(key, record, len)) return true;  // common case: no split
-    insertPessimistic(key, record, len);                  // rare: hold unsafe ancestors
-    return true;
+    if(auto result = insertOptimistic(key, record, len)) return *result;  // common case: no split
+    return insertPessimistic(key, record, len);                           // rare: hold unsafe ancestors
 }
 
 // returns whether a record with this key was found and deleted
@@ -237,7 +241,7 @@ WritePageGuard BPlusTree::writeLatchLeaf(const Key& key){
     return bpm_->WritePage(leaf_id, AccessType::Index);  // leaf latched before node drops
 }
 
-bool BPlusTree::insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len){
+std::optional<InsertResult> BPlusTree::insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len){
     WritePageGuard leaf = writeLatchLeaf(key);
     return tryInsertIntoLeaf(leaf, key, rec, len);
 }
@@ -257,7 +261,7 @@ bool BPlusTree::removeOptimistic(const Key& key){
 }
 
 // write-crab down, release ancestors when a child is safe
-void BPlusTree::insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len){
+InsertResult BPlusTree::insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len){
     LatchedPath path;
     path.root_lock = std::unique_lock(*root_latch_);
     page_id_t pid = root_page_id;
@@ -274,16 +278,17 @@ void BPlusTree::insertPessimistic(const Key& key, const uint8_t* rec, uint16_t l
     }
 
     WritePageGuard& leaf = path.crumbs.back().guard;
-    // the leaf may have gained room since the optimistic pass
-    if(tryInsertIntoLeaf(leaf, key, rec, len)) return;
+    // the leaf may have gained room, or this key, since the optimistic pass
+    if(auto result = tryInsertIntoLeaf(leaf, key, rec, len)) return *result;
 
     SplitResult s = splitLeaf(leaf);  // fresh right leaf, latched; separator copied out
     WritePageGuard& target = key.Compare(s.separator) >= 0 ? s.right : leaf;
-    bool inserted = tryInsertIntoLeaf(target, key, rec, len);
-    assert(inserted);  // kMaxRecordSize guarantees room after one split
-    (void)inserted;
+    auto result = tryInsertIntoLeaf(target, key, rec, len);
+    assert(result == InsertResult::Ok);  // kMaxRecordSize guarantees room after one split
+    (void)result;
 
     insertIntoParent(path, s.separator, s.right_id);
+    return InsertResult::Ok;
 }
 
 // Splits a latched leaf; parent wiring is insertIntoParent's job. Separator is copied up.
