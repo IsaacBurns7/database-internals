@@ -110,7 +110,9 @@ public:
 	    // root is internal. Derive it by walking down from the root until height_ is persisted.
 	void init(std::shared_ptr<BufferPoolManager> bpm){ this->bpm_ = bpm; }
 	bool insert(uint8_t* record, uint16_t len); //latch crabbing: optimistic, then pessimistic
-	bool remove(Key key);
+	bool remove(Key key); //latch crabbing: optimistic only for now
+		// TODO(vacuum): remove() never merges, so leaves can end up sparse or empty. Add a
+		// vacuum pass that merges/rebalances underfull nodes and frees the emptied pages.
 	std::pair<uint8_t*, uint16_t> get(Key target);
     BPlusTreeIterator scan(Key start, Key end);
 		// range scan — returns a cursor over [start, end], not a materialized list.
@@ -134,11 +136,13 @@ private:
 	ChildRef childFor(const SlottedPageView& node, const Key& key) const;  // keys [1, n), key 0 = -inf
 	slot_id_t leafLowerBound(const SlottedPageView& leaf, const Key& key) const;  // tombstone-aware
     FindRecordMetadata findRecord(Key target);
-        //used by get(), remove(), scan()
+        //used by get(), scan()
 
+	WritePageGuard writeLatchLeaf(const Key& key);  // shared descent of the optimistic paths
 	bool tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len);
 	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified
 	void insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len);
+	bool removeOptimistic(const Key& key); //false = key not found
 	uint16_t maxPairSize() const;  // largest (key, child) pair an internal page may need to absorb
 	// split one already-latched page; parent wiring is insertIntoParent's job
 	SplitResult splitLeaf(WritePageGuard& leaf);

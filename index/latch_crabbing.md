@@ -1,14 +1,14 @@
-# Latch crabbing: problems outside `insert`
+# Latch crabbing: problems outside `insert` and `remove`
 
-Latch crabbing for insert is implemented (`insert`: `insertOptimistic`,
-then `insertPessimistic`) but not yet tested. These problems remain outside it. All of them are to
+Latch crabbing is implemented for insert (`insertOptimistic`, then
+`insertPessimistic`) and for remove (`removeOptimistic` only; it never merges),
+but not yet tested with multiple threads. These problems remain outside it. All of them are to
 be done later.
 
-- **`get` and `remove` have the same race.** They call `findRecord`, which
-  releases everything, then re-latch the leaf by page id; the leaf may have
-  split in between. They should use `insertOptimistic`'s descent (read-crab
-  down, then a read or write latch on the leaf) and keep that guard instead of
-  looking the leaf up again.
+- **`get` has a race.** It calls `findRecord`, which releases everything, then
+  re-latches the leaf by page id; the leaf may have split in between. It should
+  descend like `writeLatchLeaf`, but with a read latch on the leaf, and keep
+  that guard instead of looking the leaf up again.
 - **Pin budget.** With h = `height_` (a path is h + 1 pages), one pessimistic
   insert that splits every level peaks at h + 3 pins, during `splitLeaf`: the
   whole held path, the fresh right leaf, and the old right sibling.

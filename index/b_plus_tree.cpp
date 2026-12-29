@@ -165,28 +165,13 @@ bool BPlusTree::insert(uint8_t* record, uint16_t len){
     return true;
 }
 
-//returns whether or not it successfully deleted
-// TODO(root latch): findRecord+re-latch race; switch to insertOptimistic's descent under shared root_latch_
+// returns whether a record with this key was found and deleted
+// TODO(merge): add removePessimistic. removeOptimistic should bail out before deleting if the
+//   leaf would underflow; removePessimistic then write-crabs down, releasing ancestors once a
+//   child is safe (stays above min fill after losing one entry), and merges or redistributes.
+//   Latch siblings left to right, like splitLeaf, or the two can deadlock.
 bool BPlusTree::remove(Key key){
-//this can be a function (internal)
-	FindRecordMetadata find_record_metadata = findRecord(key);
-    WritePageGuard guard = bpm_->WritePage(find_record_metadata.leaf_page, AccessType::Index);
-
-//this can be a function (internal)
-    // read through a view first so a miss doesn't mark the page dirty
-    SlottedPageView view(guard.GetData());
-    auto [bytes,len] = view.getRecord(find_record_metadata.leaf_slot);
-    Key found_key = extractKey((const uint8_t*)bytes, len);
-    if(key.Compare(found_key)){ //if keys are equal, returns 1, -1 -> coalesces to true
-        return false;
-    }
-    SlottedPage leaf(guard.GetDataMut());
-    bool ret = leaf.deleteRecord(find_record_metadata.leaf_slot);
-    //LATER
-        //if this + right sibling (via sibling pointer) can fit in one page, merge
-            //not so sure if this is a good idea??
-            //PLUS!!!! merge updates ancestral keys via BTStack
-	return ret;
+    return removeOptimistic(key);
 }
 
 //returns record that matches target. Caller owns the returned buffer and
@@ -251,17 +236,13 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
 }
 
 // read-crab down, write-latch only the leaf
-bool BPlusTree::insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len){
+WritePageGuard BPlusTree::writeLatchLeaf(const Key& key){
     std::shared_lock root_lock(*root_latch_);
     page_id_t pid = root_page_id;
     uint32_t levels = height_;
 
     // guard ctors latch the page, so the root is latched before root_lock drops
-    if(levels == 0){  // root is the leaf
-        WritePageGuard leaf = bpm_->WritePage(pid, AccessType::Index);
-        root_lock.unlock();
-        return tryInsertIntoLeaf(leaf, key, rec, len);
-    }
+    if(levels == 0) return bpm_->WritePage(pid, AccessType::Index);  // root is the leaf
 
     ReadPageGuard node = bpm_->ReadPage(pid, AccessType::Lookup);
     root_lock.unlock();
@@ -270,9 +251,26 @@ bool BPlusTree::insertOptimistic(const Key& key, const uint8_t* rec, uint16_t le
         node = bpm_->ReadPage(child, AccessType::Lookup);  // child latched before parent drops
     }
     page_id_t leaf_id = childFor(SlottedPageView(node.GetData()), key).child;
-    WritePageGuard leaf = bpm_->WritePage(leaf_id, AccessType::Index);
-    node.Drop();
+    return bpm_->WritePage(leaf_id, AccessType::Index);  // leaf latched before node drops
+}
+
+bool BPlusTree::insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len){
+    WritePageGuard leaf = writeLatchLeaf(key);
     return tryInsertIntoLeaf(leaf, key, rec, len);
+}
+
+// Never merges, so only the leaf changes: separators stay valid lower bounds.
+bool BPlusTree::removeOptimistic(const Key& key){
+    WritePageGuard guard = writeLatchLeaf(key);
+
+    // search through a view so a miss doesn't mark the page dirty
+    SlottedPageView view(guard.GetData());
+    slot_id_t slot = leafLowerBound(view, key);
+    auto [bytes, len] = view.getRecord(slot);
+    if(len == 0) return false;  // no live key >= target in this leaf
+    if(key.Compare(extractKey(reinterpret_cast<const uint8_t*>(bytes), len)) != 0) return false;
+
+    return SlottedPage(guard.GetDataMut()).deleteRecord(slot);
 }
 
 // write-crab down, release ancestors when a child is safe
