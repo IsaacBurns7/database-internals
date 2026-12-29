@@ -270,6 +270,9 @@ private:
     }
 
     // Tombstone-aware strict upper_bound: like leafLowerBound(), but > instead of >=.
+    // TODO(scan): cross leaves by sibling pointer alone. Keys in the scan range can shift between
+    // Next() calls, so loadNextLeaf() re-descends from the root, O(height) per leaf crossed.
+    // Revisit once we have MVCC, an immutable data structure, or key-range locks.
     slot_id_t seekFirstAfter(const SlottedPageView& page, const Key& key) const {
         slot_id_t lo = 0, hi = page.getSlotCount();
         while(lo < hi){
