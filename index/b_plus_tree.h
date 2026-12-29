@@ -189,10 +189,10 @@ private:
  * DIRECTION (A), implemented below. (B) was rejected; (C) waits for MVCC.
  *
  * (A) RE-SEEK BY KEY — IMPLEMENTED
- *     Next() keeps only the last key emitted (cursor_) and a private copy of one
- *     leaf, so no slot_id, page id or latch is held between calls. When the copy
- *     runs out, loadNextLeaf() descends to cursor_'s leaf again and crabs right
- *     from there. Costs a root-to-leaf descent per leaf crossed.
+ *     Next() keeps the last key emitted (cursor_), a private copy of one leaf, and
+ *     that leaf's page id; no slot_id or latch is held between calls. When the copy
+ *     runs out, loadNextLeaf() re-latches the leaf and crabs right from there. Safe
+ *     because splits only move keys right and leaves are never freed (yet).
  *
  * (B) LATCH THE PAGE FOR THE ITERATOR'S LIFETIME ON IT — REJECTED
  *     Saves the copy and the descent, but a caller that inserts or removes inside
@@ -218,7 +218,7 @@ public:
         tree_(tree), end_(end){
             data_ = new char[PAGE_SIZE]();  // zeroed = no slots, so Next() is safe if nothing loads
             setCursor(start);
-            loadNextLeaf();
+            loadNextLeaf(tree_->readLatchLeaf(*cursor_));
         }
     ~BPlusTreeIterator(){ delete[] data_; }
 
@@ -228,7 +228,7 @@ public:
         SlottedPageView page(data_);
         slot_id_t pos = seek(page);
         if(pos == page.getSlotCount()){
-            if(!loadNextLeaf()) return std::nullopt;
+            if(!loadNextLeaf(tree_->bpm_->ReadPage(page_id_, AccessType::Scan))) return std::nullopt;
             pos = seek(page);  // data_ now holds the new leaf
         }
 
@@ -241,10 +241,13 @@ public:
     }
 
 private:
-    // Copies the first leaf that still has a record for us into data_; false if none does.
-    // Starts from the root, so splits since the last call don't matter.
-    bool loadNextLeaf(){
-        ReadPageGuard guard = tree_->readLatchLeaf(*cursor_);
+    // Copies the first leaf that still has a record for us into data_, looking from `guard`
+    // rightward; false if none does. Keys split off since the last call are to the right.
+    // TODO(merge/vacuum): once leaves can be merged or freed, page_id_ may go stale between
+    // Next() calls. Detect it (e.g. the page's LSN changed since we copied it; nothing sets
+    // LSNs yet) and re-descend with readLatchLeaf(*cursor_).
+    bool loadNextLeaf(ReadPageGuard guard){
+        page_id_ = guard.GetPageId();
         while(true){
             SlottedPageView leaf(guard.GetData());
             if(seek(leaf) < leaf.getSlotCount()) break;
@@ -252,6 +255,7 @@ private:
             if(right == INVALID_PAGE_ID) return false;
             guard = tree_->bpm_->ReadPage(right, AccessType::Scan);  // right latched before this leaf drops
         }
+        page_id_ = guard.GetPageId();
         std::memcpy(data_, guard.GetData(), PAGE_SIZE);
         return true;
     }
@@ -270,9 +274,6 @@ private:
     }
 
     // Tombstone-aware strict upper_bound: like leafLowerBound(), but > instead of >=.
-    // TODO(scan): cross leaves by sibling pointer alone. Keys in the scan range can shift between
-    // Next() calls, so loadNextLeaf() re-descends from the root, O(height) per leaf crossed.
-    // Revisit once we have MVCC, an immutable data structure, or key-range locks.
     slot_id_t seekFirstAfter(const SlottedPageView& page, const Key& key) const {
         slot_id_t lo = 0, hi = page.getSlotCount();
         while(lo < hi){
@@ -297,6 +298,7 @@ private:
 	bool emitted_ = false;          // cursor_ was already returned, so resume strictly after it
 	Key end_;
 
+	page_id_t page_id_;             // the leaf data_ was copied from; where loadNextLeaf() resumes
 	char *data_;                    // private copy of one leaf
 };
 
