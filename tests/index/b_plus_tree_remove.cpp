@@ -10,7 +10,7 @@ class BPlusTreeRemoveTest : public BPlusTreeTest {
 protected:
     void SetUp() override {
         BPlusTreeTest::SetUp();
-        // big enough that nothing is evicted (see the open ArcReplacer ghost bug)
+        // big enough that nothing is evicted; SmallPool tests use fewer frames
         bpm_ = std::make_shared<BufferPoolManager>(kBigPoolFrames, dm_);
     }
 
@@ -112,4 +112,19 @@ TEST_F(BPlusTreeRemoveTest, ConcurrentRemovesOfDisjointKeysKeepTheRest) {
     for (int64_t id = 0; id < kNumKeys; ++id) {
         ASSERT_EQ(Contains(tree, id), id % (kNumThreads + 1) == kNumThreads) << "id " << id;
     }
+}
+
+// far fewer frames than leaves, so pages are evicted and reloaded throughout
+TEST_F(BPlusTreeRemoveTest, SmallPoolConcurrentRemovesSucceedOnce) {
+    bpm_ = std::make_shared<BufferPoolManager>(16, dm_);
+    BPlusTree tree = MakeFilledTree();
+    std::atomic<int64_t> removed{0};
+    RunThreads([&](int) {
+        for (int64_t id = 0; id < kNumKeys; ++id) {
+            if (tree.remove(MakeKey(id))) ++removed;
+        }
+    });
+
+    EXPECT_EQ(removed, kNumKeys);
+    for (int64_t id = 0; id < kNumKeys; ++id) ASSERT_FALSE(Contains(tree, id)) << "id " << id;
 }

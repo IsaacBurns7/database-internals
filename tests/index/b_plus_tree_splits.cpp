@@ -59,8 +59,7 @@ class BPlusTreeInsertTest : public BPlusTreeTest {
 protected:
     void SetUp() override {
         BPlusTreeTest::SetUp();
-        // Big enough that nothing is evicted: sidesteps the open ArcReplacer ghost bug
-        // (see index/latch_crabbing.md).
+        // Big enough that nothing is evicted, so these exercise the tree alone.
         bpm_ = std::make_shared<BufferPoolManager>(kBigPoolFrames, dm_);
     }
 

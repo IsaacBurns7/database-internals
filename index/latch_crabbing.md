@@ -17,9 +17,5 @@ remain outside it. All of them are to be done later.
   below it, and its own fresh page. A root split holds the h + 1 fresh pages
   plus the new root, also h + 2. `POOL_SIZE` = 5 runs out once `height_`
   reaches 3, for a single thread; concurrent threads share the same frames.
-- **Open ArcReplacer ghost bug.** `RecordAccess` drops the oldest ghost page
-  with `mru_ghost_.pop_back()` / `mfu_ghost_.pop_back()` but leaves it in
-  `ghost_map_`. Reading that page again aborts with "marked MRU_GHOST in
-  ghost_map_ but not found", so runs that evict pages can still die.
 - **`root_page_id` and `height_` aren't persisted.** That was already true of
   `root_page_id`; this adds `height_`.

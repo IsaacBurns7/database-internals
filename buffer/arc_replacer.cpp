@@ -209,9 +209,11 @@ void ArcReplacer::RecordAccess(frame_id_t frame_id, page_id_t page_id, [[maybe_u
             LogFatalStream(__FILE__, __LINE__) << "mru_size_ (" << mru_size_ << ") + mru_ghost_size_ (" << mru_ghost_size_ << ") exceeds replacer_size_ (" << replacer_size_ << ")";
         }
         if(mru_size_ + mru_ghost_size_ == replacer_size_){
+            ghost_map_.erase(mru_ghost_.back());
             mru_ghost_.pop_back();
             mru_ghost_size_--;
         }else if(mru_size_ + mru_ghost_size_ + mfu_size_ + mfu_ghost_size_ == (2 * replacer_size_)){
+            ghost_map_.erase(mfu_ghost_.back());
             mfu_ghost_.pop_back();
             mfu_ghost_size_--;
         }

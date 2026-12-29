@@ -93,6 +93,7 @@ add_executable(index_tests
 
 add_executable(buffer_tests
   tests/buffer/arc_replacer.cpp
+  tests/buffer/buffer_pool_manager.cpp
 )
 
 target_link_libraries(storage_tests
@@ -121,6 +122,7 @@ target_link_libraries(buffer_tests
   PRIVATE
   gtest_main
   buffer_logic
+  storage_logic
 )
 
 include(GoogleTest)
