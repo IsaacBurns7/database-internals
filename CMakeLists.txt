@@ -89,6 +89,7 @@ add_executable(index_tests
   tests/index/b_plus_tree.cpp
   tests/index/b_plus_tree_splits.cpp
   tests/index/b_plus_tree_remove.cpp
+  tests/index/b_plus_tree_scan.cpp
 )
 
 add_executable(buffer_tests

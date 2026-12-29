@@ -4,6 +4,7 @@
 //   - tests/index/b_plus_tree.cpp          (extractKey, findRecord)
 //   - tests/index/b_plus_tree_splits.cpp   (splitRoot, end-to-end insert)
 //   - tests/index/b_plus_tree_remove.cpp   (remove)
+//   - tests/index/b_plus_tree_scan.cpp     (scan during writes)
 // One accessor struct instead of one per file: BPlusTree only declares
 // `friend struct BPlusTreeTestAccess;` once, and both TUs including this
 // header get an identical (ODR-safe) definition of it.

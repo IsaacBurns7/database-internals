@@ -136,9 +136,9 @@ private:
 	ChildRef childFor(const SlottedPageView& node, const Key& key) const;  // keys [1, n), key 0 = -inf
 	slot_id_t leafLowerBound(const SlottedPageView& leaf, const Key& key) const;  // tombstone-aware
     FindRecordMetadata findRecord(Key target);
-        //used by scan()
+        //only used by tests now; get/remove/scan use the LatchLeaf descents
 
-	ReadPageGuard readLatchLeaf(const Key& key);  // descent used by get()
+	ReadPageGuard readLatchLeaf(const Key& key);  // descent used by get() and scan()
 	WritePageGuard writeLatchLeaf(const Key& key);  // shared descent of the optimistic paths
 	bool tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len);
 	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified
@@ -179,7 +179,6 @@ private:
  * materializing the whole range up front (see BPlusTree::scan()).
  * Mirrors BPlusTree::get()'s per-slot decode via extractKey(), just repeated
  * slot-by-slot and across sibling pointers instead of a single lookup.
- * NOT YET IMPLEMENTED — declarations only.
  */
 
 /*
@@ -192,29 +191,17 @@ private:
  * it forward, and compactify() (which now also drops tombstoned entries from
  * Slot[], see slotted_page.cpp) can shift it backward or invalidate it
  * outright. Next() below no longer caches slot_id_ across calls — see
- * DIRECTION (A), implemented below. (B) and (C) are documented but not
- * implemented — both depend on infrastructure that doesn't exist yet.
+ * DIRECTION (A), implemented below. (B) was rejected; (C) waits for MVCC.
  *
  * (A) RE-SEEK BY KEY — IMPLEMENTED
- *     Next() caches last_key_ (the last key emitted) instead of a slot_id.
- *     Every call re-runs a binary search (seekFirstAfter(), the same
- *     tombstone-aware shape as BPlusTree::findRecord()'s leaf search) against
- *     the CURRENT state of the page to relocate the next record, rather than
- *     trusting a stored index. The only slot_id ever held onto is
- *     start_slot_, and only until the first call sets last_key_ — after
- *     that, no slot_id is cached again. Costs an extra O(log n) search per
- *     Next() instead of an O(1) increment, in exchange for never trusting a
- *     position across a mutation boundary.
+ *     Next() keeps only the last key emitted (cursor_) and a private copy of one
+ *     leaf, so no slot_id, page id or latch is held between calls. When the copy
+ *     runs out, loadNextLeaf() descends to cursor_'s leaf again and crabs right
+ *     from there. Costs a root-to-leaf descent per leaf crossed.
  *
- * (B) LATCH THE PAGE FOR THE ITERATOR'S LIFETIME ON IT — FUTURE, needs latch
- *     crabbing. Once real page-level latching exists (see the "will
- *     implement latch crabbing for concurrency" note on BPlusTree), Next()
- *     could take a read latch on page_id_ on arrival and hold it until
- *     crossing to the right sibling — at which point slot_id_++ becomes
- *     valid again and (A)'s per-call search cost goes away, because
- *     concurrent mutation of a latched page is externally forbidden rather
- *     than defended against by re-deriving position. Not worth building
- *     before latch crabbing lands.
+ * (B) LATCH THE PAGE FOR THE ITERATOR'S LIFETIME ON IT — REJECTED
+ *     Saves the copy and the descent, but a caller that inserts or removes inside
+ *     its own scan loop would deadlock on the leaf, and a slow caller blocks writers.
  *
  * (C) MATERIALIZE THE PAGE ONCE PER CROSSING — FUTURE, needs MVCC. Once
  *     multi-version reads exist, the iterator could copy every version-
@@ -230,64 +217,65 @@ private:
  */
 class BPlusTreeIterator {
 public:
-    BPlusTreeIterator(BPlusTree *tree, page_id_t start_page, slot_id_t start_slot, Key end):
-        tree_(tree), page_id_(start_page), start_slot_(start_slot), end_(end){
-            data_ = new char[PAGE_SIZE];
-            loadPage(start_page);
+    // Safe alongside concurrent writers; a single iterator is for one thread only.
+    // `end` is a view: its bytes must outlive the iterator.
+    BPlusTreeIterator(BPlusTree *tree, const Key& start, Key end):
+        tree_(tree), end_(end){
+            data_ = new char[PAGE_SIZE]();  // zeroed = no slots, so Next() is safe if nothing loads
+            setCursor(start);
+            loadNextLeaf();
         }
     ~BPlusTreeIterator(){ delete[] data_; }
 
-    // Returns the record at the cursor's current position and advances past
-    // it, crossing into the right-sibling leaf when the current page is
-    // exhausted. Returns std::nullopt once the extracted key exceeds end_,
-    // or once there is no right sibling left to cross into.
-    //
-    // Implements DIRECTION (A) above: position is re-derived from last_key_
-    // via seekFirstAfter() every call, never trusted as a cached slot_id.
+    // Returns the next record in [start, end], or std::nullopt when there are none left.
+    // The pointer is into the iterator's own copy: valid until the following Next().
     std::optional<std::pair<uint8_t*, uint16_t>> Next(){
-        SlottedPage current_page = SlottedPage(data_);
-        slot_id_t pos = last_key_.has_value()
-            ? seekFirstAfter(current_page, *last_key_)
-            : start_slot_;
-
-        while(true){
-            slot_id_t n = current_page.getSlotCount();
-            while(pos < n && current_page.getRecord(pos).second == 0) pos++; //skip tombstones
-
-            if(pos < n){
-                auto [bytes, len] = current_page.getRecord(pos);
-                Key key = tree_->extractKey(reinterpret_cast<const uint8_t*>(bytes), len);
-                if(key.Compare(end_) > 0) return std::nullopt; //past the range
-                last_key_ = key;
-                return std::pair<uint8_t*, uint16_t>{(uint8_t*)bytes, len};
-            }
-
-            //page exhausted — cross to right sibling and resume from its start
-            page_id_t right = current_page.getRightSibling();
-            // TODO(concurrency): hold the current leaf's latch while latching `right`
-            // (crabbing). If latches are dropped between Next() calls, record the
-            // page's LSN and re-seek from last_key_ when it no longer matches.
-            if(right == INVALID_PAGE_ID) return std::nullopt;
-            page_id_ = right;
-            loadPage(page_id_);
-            current_page = SlottedPage(data_);
-            pos = 0;
+        SlottedPageView page(data_);
+        slot_id_t pos = seek(page);
+        if(pos == page.getSlotCount()){
+            if(!loadNextLeaf()) return std::nullopt;
+            pos = seek(page);  // data_ now holds the new leaf
         }
+
+        auto [bytes, len] = page.getRecord(pos);
+        Key key = tree_->extractKey(reinterpret_cast<const uint8_t*>(bytes), len);
+        if(key.Compare(end_) > 0) return std::nullopt; //past the range
+        setCursor(key);
+        emitted_ = true;
+        return std::pair<uint8_t*, uint16_t>{(uint8_t*)bytes, len};
     }
 
 private:
-    // Copies the page into data_ and releases the guard, so the iterator
-    // holds no latch between Next() calls.
-    void loadPage(page_id_t page_id){
-        ReadPageGuard guard = tree_->bpm_->ReadPage(page_id, AccessType::Scan);
+    // Copies the first leaf that still has a record for us into data_; false if none does.
+    // Starts from the root, so splits since the last call don't matter.
+    bool loadNextLeaf(){
+        ReadPageGuard guard = tree_->readLatchLeaf(*cursor_);
+        while(true){
+            SlottedPageView leaf(guard.GetData());
+            if(seek(leaf) < leaf.getSlotCount()) break;
+            page_id_t right = leaf.getRightSibling();
+            if(right == INVALID_PAGE_ID) return false;
+            guard = tree_->bpm_->ReadPage(right, AccessType::Scan);  // right latched before this leaf drops
+        }
         std::memcpy(data_, guard.GetData(), PAGE_SIZE);
+        return true;
     }
 
-    // Tombstone-aware strict upper_bound: first live slot whose key is
-    // greater than `key`. Mirrors BPlusTree::findRecord()'s leaf-level
-    // binary search, just with a strict-greater comparator instead of >=,
-    // since we want the record AFTER the last one already emitted.
-    slot_id_t seekFirstAfter(SlottedPage& page, const Key& key) const {
+    // cursor_ must own its bytes: they outlive the page they were read from
+    void setCursor(const Key& key){
+        cursor_bytes_.assign(key.GetData(), key.GetData() + key.GetSize());
+        cursor_ = Key::FromBytes(key.GetTypeId(), key.GetWidth(), cursor_bytes_.data(), key.GetSize());
+    }
+
+    // first live slot after cursor_ (or at it, before anything is emitted); slot count if none
+    slot_id_t seek(const SlottedPageView& page) const {
+        slot_id_t pos = emitted_ ? seekFirstAfter(page, *cursor_) : tree_->leafLowerBound(page, *cursor_);
+        while(pos < page.getSlotCount() && page.getRecord(pos).second == 0) pos++; //skip tombstones
+        return pos;
+    }
+
+    // Tombstone-aware strict upper_bound: like leafLowerBound(), but > instead of >=.
+    slot_id_t seekFirstAfter(const SlottedPageView& page, const Key& key) const {
         slot_id_t lo = 0, hi = page.getSlotCount();
         while(lo < hi){
             slot_id_t mid = static_cast<slot_id_t>(lo + (hi - lo) / 2);
@@ -306,13 +294,12 @@ private:
     }
 
 	BPlusTree *tree_;
-	page_id_t page_id_;              // cached across Next() calls — see stale-reference note above
-	slot_id_t start_slot_;          // only consulted before last_key_ is set (the very first call)
-	std::optional<Key> last_key_;   // last key emitted; drives seekFirstAfter() on every later call
-    Key end_;
+	std::vector<uint8_t> cursor_bytes_;
+	std::optional<Key> cursor_;     // start key, then the last key emitted; points into cursor_bytes_
+	bool emitted_ = false;          // cursor_ was already returned, so resume strictly after it
+	Key end_;
 
-    char *data_; //invariant is this is valid
-        //should this be a Page?
+	char *data_;                    // private copy of one leaf
 };
 
 #endif

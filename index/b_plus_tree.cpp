@@ -195,11 +195,8 @@ std::pair<uint8_t*, uint16_t> BPlusTree::get(Key target){
 }
 
 //returns iterator that goes from start to end via Next() 
-// TODO(root latch): starting descent goes through findRecord; needs shared root_latch_
 BPlusTreeIterator BPlusTree::scan(Key start, Key end){
-    FindRecordMetadata start_data = findRecord(start);
-    BPlusTreeIterator iterator{this, start_data.leaf_page, start_data.leaf_slot, end};
-	return iterator; 
+    return BPlusTreeIterator(this, start, end);
 }
 
 // ============================================================================
