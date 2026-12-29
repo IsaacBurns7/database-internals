@@ -5,9 +5,11 @@
 // BPlusTreeTestAccess (see b_plus_tree_test_util.h).
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <numeric>
 #include <random>
+#include <thread>
 
 class BPlusTreeSplitTest : public BPlusTreeTest {};
 
@@ -204,4 +206,42 @@ TEST_F(BPlusTreeInsertTest, FillingInternalRootSplitsItIntoNewRoot) {
     EXPECT_EQ(BPlusTreeTestAccess::GetHeight(tree), 2u);
     ExpectAllFound(tree, ids);
     ExpectScanAscending(tree, ids);
+}
+
+// one thread inserts odd ids, shifting and splitting leaves, while others get() the
+// even ids, which are in the tree throughout
+TEST_F(BPlusTreeInsertTest, GetDuringInsertsNeverMissesExistingKeys) {
+    constexpr int64_t kNumIds = 20000;
+    constexpr int kNumReaders = 3;
+    BPlusTree tree = MakeEmptyTree();
+    for (int64_t id = 0; id < kNumIds; id += 2) InsertKey(tree, id);
+
+    std::atomic<bool> done{false};
+    std::atomic<int64_t> missed{0}, wrong{0};
+    std::vector<std::thread> readers;
+    for (int r = 0; r < kNumReaders; ++r) {
+        readers.emplace_back([&, r] {
+            // an even stride hops between leaves but stays on even ids
+            for (int64_t id = 2 * r; !done; id = (id + 2 * 7919) % kNumIds) {
+                auto [bytes, len] = tree.get(MakeKey(id));
+                if (bytes == nullptr) {
+                    ++missed;
+                    continue;
+                }
+                int64_t value = 0;
+                std::memcpy(&value, bytes + 8, 8);
+                delete[] bytes;
+                if (value != id * 10) ++wrong;
+            }
+        });
+    }
+    for (int64_t id = 1; id < kNumIds; id += 2) InsertKey(tree, id);
+    done = true;
+    for (auto& reader : readers) reader.join();
+
+    EXPECT_EQ(missed, 0);
+    EXPECT_EQ(wrong, 0);
+    std::vector<int64_t> ids(kNumIds);
+    std::iota(ids.begin(), ids.end(), 0);
+    ExpectAllFound(tree, ids);
 }
