@@ -136,8 +136,9 @@ private:
 	ChildRef childFor(const SlottedPageView& node, const Key& key) const;  // keys [1, n), key 0 = -inf
 	slot_id_t leafLowerBound(const SlottedPageView& leaf, const Key& key) const;  // tombstone-aware
     FindRecordMetadata findRecord(Key target);
-        //used by get(), scan()
+        //used by scan()
 
+	ReadPageGuard readLatchLeaf(const Key& key);  // descent used by get()
 	WritePageGuard writeLatchLeaf(const Key& key);  // shared descent of the optimistic paths
 	bool tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const uint8_t* rec, uint16_t len);
 	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified

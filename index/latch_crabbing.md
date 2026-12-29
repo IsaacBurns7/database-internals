@@ -5,10 +5,6 @@ Latch crabbing is implemented for insert (`insertOptimistic`, then
 Concurrent removes are tested; concurrent inserts are not yet. These problems
 remain outside it. All of them are to be done later.
 
-- **`get` has a race.** It calls `findRecord`, which releases everything, then
-  re-latches the leaf by page id; the leaf may have split in between. It should
-  descend like `writeLatchLeaf`, but with a read latch on the leaf, and keep
-  that guard instead of looking the leaf up again.
 - **Pin budget.** With h = `height_` (a path is h + 1 pages), one pessimistic
   insert that splits every level peaks at h + 3 pins, during `splitLeaf`: the
   whole held path, the fresh right leaf, and the old right sibling.

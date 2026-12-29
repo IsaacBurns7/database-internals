@@ -178,15 +178,12 @@ bool BPlusTree::remove(Key key){
 //must delete[] it — the page guard is released before this function returns,
 //so the record can't be handed back as a pointer into the frame (unlike the
 //iterator, which keeps its own page copy alive for its whole lifetime).
-// TODO(root latch): findRecord+re-latch race; switch to insertOptimistic's descent under shared root_latch_
 std::pair<uint8_t*, uint16_t> BPlusTree::get(Key target){
- //this can be a function (internal)
-	FindRecordMetadata find_record_metadata = findRecord(target);
-    ReadPageGuard guard = bpm_->ReadPage(find_record_metadata.leaf_page, AccessType::Lookup);
+    // search and copy under one guard: bytes and found_key point into the frame
+    ReadPageGuard guard = readLatchLeaf(target);
     SlottedPageView leaf(guard.GetData());
-
-//this can be a function (internal)
-    auto [bytes,len] = leaf.getRecord(find_record_metadata.leaf_slot);
+    auto [bytes,len] = leaf.getRecord(leafLowerBound(leaf, target));
+    if(len == 0) return {nullptr, 0};  // no live key >= target in this leaf
     Key found_key = extractKey((const uint8_t*)bytes, len);
     if(target.Compare(found_key)){ //if keys are equal, returns 1, -1 -> coalesces to true
         return {nullptr, 0};
@@ -233,6 +230,19 @@ FindRecordMetadata BPlusTree::findRecord(Key target){
     ret.leaf_slot = leafLowerBound(current_page_data, target);
     ret.bt_stack = std::move(bt_stack);
     return ret;
+}
+
+// read-crab down to the leaf, which stays latched
+ReadPageGuard BPlusTree::readLatchLeaf(const Key& key){
+    std::shared_lock root_lock(*root_latch_);
+    uint32_t levels = height_;
+    ReadPageGuard node = bpm_->ReadPage(root_page_id, AccessType::Lookup);
+    root_lock.unlock();
+    for(uint32_t level = levels; level > 0; --level){
+        page_id_t child = childFor(SlottedPageView(node.GetData()), key).child;
+        node = bpm_->ReadPage(child, AccessType::Lookup);  // child latched before parent drops
+    }
+    return node;
 }
 
 // read-crab down, write-latch only the leaf
