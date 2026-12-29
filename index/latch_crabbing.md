@@ -1,9 +1,9 @@
 # Latch crabbing: problems outside `insert` and `remove`
 
 Latch crabbing is implemented for insert (`insertOptimistic`, then
-`insertPessimistic`) and for remove (`removeOptimistic` only; it never merges),
-but not yet tested with multiple threads. These problems remain outside it. All of them are to
-be done later.
+`insertPessimistic`) and for remove (`removeOptimistic` only; it never merges).
+Concurrent removes are tested; concurrent inserts are not yet. These problems
+remain outside it. All of them are to be done later.
 
 - **`get` has a race.** It calls `findRecord`, which releases everything, then
   re-latches the leaf by page id; the leaf may have split in between. It should

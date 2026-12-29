@@ -1,6 +1,10 @@
 #include "b_plus_tree_test_util.h"
 
-// Tests for BPlusTree::remove(): tombstones in one leaf, and across split leaves.
+// Tests for BPlusTree::remove(): tombstones in one leaf, across split leaves,
+// and from several threads at once.
+
+#include <atomic>
+#include <thread>
 
 class BPlusTreeRemoveTest : public BPlusTreeTest {
 protected:
@@ -30,6 +34,15 @@ protected:
         return tree;
     }
 
+    // runs body(thread index) on kNumThreads threads and waits for all of them
+    template <typename Body>
+    static void RunThreads(Body body) {
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(body, t);
+        for (auto& thread : threads) thread.join();
+    }
+
+    static constexpr int kNumThreads = 4;
     static constexpr size_t kBigPoolFrames = 2048;
     static constexpr int64_t kNumKeys = 4000;
 };
@@ -69,4 +82,34 @@ TEST_F(BPlusTreeRemoveTest, RemoveAndReinsertAcrossManyLeaves) {
     for (int64_t id = 1; id < kNumKeys; id += 2) ASSERT_TRUE(tree.remove(MakeKey(id))) << "id " << id;
     for (int64_t id = 0; id < kNumKeys; ++id) ASSERT_TRUE(Insert(tree, id)) << "id " << id;
     for (int64_t id = 0; id < kNumKeys; ++id) ASSERT_TRUE(Contains(tree, id)) << "id " << id;
+}
+
+// every thread tries every key: exactly one of them may win each
+TEST_F(BPlusTreeRemoveTest, ConcurrentRemovesOfSameKeysSucceedOnce) {
+    BPlusTree tree = MakeFilledTree();
+    std::atomic<int64_t> removed{0};
+    RunThreads([&](int) {
+        for (int64_t id = 0; id < kNumKeys; ++id) {
+            if (tree.remove(MakeKey(id))) ++removed;
+        }
+    });
+
+    EXPECT_EQ(removed, kNumKeys);
+    for (int64_t id = 0; id < kNumKeys; ++id) ASSERT_FALSE(Contains(tree, id)) << "id " << id;
+}
+
+// threads remove interleaved keys, so they share leaves; every 5th key is left alone
+TEST_F(BPlusTreeRemoveTest, ConcurrentRemovesOfDisjointKeysKeepTheRest) {
+    BPlusTree tree = MakeFilledTree();
+    std::atomic<int64_t> missed{0};
+    RunThreads([&](int t) {
+        for (int64_t id = t; id < kNumKeys; id += kNumThreads + 1) {
+            if (!tree.remove(MakeKey(id))) ++missed;
+        }
+    });
+
+    EXPECT_EQ(missed, 0);
+    for (int64_t id = 0; id < kNumKeys; ++id) {
+        ASSERT_EQ(Contains(tree, id), id % (kNumThreads + 1) == kNumThreads) << "id " << id;
+    }
 }

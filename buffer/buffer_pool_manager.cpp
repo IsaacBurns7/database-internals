@@ -205,48 +205,42 @@ auto BufferPoolManager::CheckedWritePage(page_id_t page_id, AccessType access_ty
         //page is not in cache, need to evict (need more memory)
             //how to bring data into the frame... after eviction    
     //for now ignore access_type, and im going to latch crab so no need for generation tags
-    if(page_table_.find(page_id) != page_table_.end()){
+    // Held through the disk read, so two misses on one page can't both load it. Dropped before
+    // the guard ctor blocks on the page latch: a guard's Drop() needs bpm_latch_.
+    std::unique_lock lock(*bpm_latch_);
+    if(auto it = page_table_.find(page_id); it != page_table_.end()){
     //case 1    
         //get frame_id/frame from cache 
-        frame_id_t frame_id;
-        std::shared_ptr<FrameHeader> frame;
-        {
-            std::scoped_lock latch(*bpm_latch_);
-            auto it = page_table_.find(page_id);
-            frame_id = it->second;
-            frame = frames_[frame_id];
-        }
+        frame_id_t frame_id = it->second;
+        std::shared_ptr<FrameHeader> frame = frames_[frame_id];
         //update replacer
         replacer_->RecordAccess(frame_id, page_id, access_type);
         if(frame->pin_count_.fetch_add(1) == 0){
-            std::scoped_lock sl(*bpm_latch_);
             replacer_->SetEvictable(frame_id, false); //was evictable, now its not
         }
+        lock.unlock();
         return WritePageGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);
             //will fetch_sub(1) w/ frame
-    }else if(num_frames_ ==  page_table_.size()){ //maybe latch on this? 
+    }else if(num_frames_ ==  page_table_.size()){
     //case 3
         frame_id_t frame_id;
         page_id_t stale_page_id;  
         std::shared_ptr<FrameHeader> frame; 
-        {
-            //evict frame_id
-            std::scoped_lock latch(*bpm_latch_);
-            std::optional<std::pair<page_id_t, frame_id_t>> evicted = replacer_->Evict();
-            if(!evicted.has_value()){ 
-                //fucking log or whatever
-                return std::nullopt; 
-            }
-            stale_page_id = evicted.value().first;
-            frame_id = evicted.value().second;
-            frame = frames_[frame_id];
-            //flush if dirty
-            if(frame->is_dirty_){
-                FlushPageUnsafe(stale_page_id);
-            } 
-            //erase stale page_id
-            page_table_.erase(stale_page_id);
+        //evict frame_id
+        std::optional<std::pair<page_id_t, frame_id_t>> evicted = replacer_->Evict();
+        if(!evicted.has_value()){ 
+            //fucking log or whatever
+            return std::nullopt; 
         }
+        stale_page_id = evicted.value().first;
+        frame_id = evicted.value().second;
+        frame = frames_[frame_id];
+        //flush if dirty
+        if(frame->is_dirty_){
+            FlushPageUnsafe(stale_page_id);
+        } 
+        //erase stale page_id
+        page_table_.erase(stale_page_id);
         
         //read page_id data into frame
         ReadRequest read_req{page_id, frame->GetDataMut(), std::promise<void>()};
@@ -254,25 +248,20 @@ auto BufferPoolManager::CheckedWritePage(page_id_t page_id, AccessType access_ty
         //DiskRequest req{std::move(read_req)};
         disk_scheduler_->Schedule_Single(std::move(read_req));
         future.get();
-        {
-            std::scoped_lock latch(*bpm_latch_);
-            page_table_[page_id] = frame_id; //link page_id and frame_id 
-        }
+        page_table_[page_id] = frame_id; //link page_id and frame_id 
         //update replacer 
         replacer_->RecordAccess(frame_id, page_id, access_type);
         replacer_->SetEvictable(frame_id, false); 
+        lock.unlock();
         return WritePageGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);        
     }else{
     //case 2
         //get frame_id/frame from free_frames_
         frame_id_t frame_id; 
         std::shared_ptr<FrameHeader> frame; 
-        {
-            std::scoped_lock latch(*bpm_latch_);
-            frame_id = free_frames_.front();
-            free_frames_.pop_front();
-            frame = frames_[frame_id];
-        }   
+        frame_id = free_frames_.front();
+        free_frames_.pop_front();
+        frame = frames_[frame_id];
         //read page_id data into frame
         ReadRequest read_req{page_id, frame->GetDataMut(), std::promise<void>()};
         auto future = read_req.done.get_future();
@@ -280,13 +269,11 @@ auto BufferPoolManager::CheckedWritePage(page_id_t page_id, AccessType access_ty
 
         disk_scheduler_->Schedule_Single(std::move(read_req));
         future.get();
-        {
-            std::scoped_lock latch(*bpm_latch_);
-            page_table_[page_id] = frame_id; //link page_id and frame_id
-        }
+        page_table_[page_id] = frame_id; //link page_id and frame_id
         //update replacer
         replacer_->RecordAccess(frame_id, page_id, access_type);
         replacer_->SetEvictable(frame_id, false); 
+        lock.unlock();
         return WritePageGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);
     }
 }
@@ -322,48 +309,42 @@ auto BufferPoolManager::CheckedReadPage(page_id_t page_id, AccessType access_typ
         //page is not in cache AND we must evict
         //page is not in cache AND we don't have to evict
     //for now ignore access_type, and im going to latch crab so no need for generation tags
-    if(page_table_.find(page_id) != page_table_.end()){
+    // Held through the disk read, so two misses on one page can't both load it. Dropped before
+    // the guard ctor blocks on the page latch: a guard's Drop() needs bpm_latch_.
+    std::unique_lock lock(*bpm_latch_);
+    if(auto it = page_table_.find(page_id); it != page_table_.end()){
     //case 1    
         //get frame_id/frame from cache 
-        frame_id_t frame_id;
-        std::shared_ptr<FrameHeader> frame;
-        {
-            std::scoped_lock latch(*bpm_latch_);
-            auto it = page_table_.find(page_id);
-            frame_id = it->second;
-            frame = frames_[frame_id];
-        }
+        frame_id_t frame_id = it->second;
+        std::shared_ptr<FrameHeader> frame = frames_[frame_id];
         //update replacer
         replacer_->RecordAccess(frame_id, page_id, access_type);
         if(frame->pin_count_.fetch_add(1) == 0){
-            std::scoped_lock sl(*bpm_latch_);
             replacer_->SetEvictable(frame_id, false); //was evictable, now its not
         }
+        lock.unlock();
         return ReadPageGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);
             //will fetch_sub(1) w/ frame
-    }else if(num_frames_ ==  page_table_.size()){ //maybe latch on this? 
+    }else if(num_frames_ ==  page_table_.size()){
     //case 3
         frame_id_t frame_id;
         page_id_t stale_page_id;  
         std::shared_ptr<FrameHeader> frame; 
-        {
-            //evict frame_id
-            std::scoped_lock latch(*bpm_latch_);
-            std::optional<std::pair<page_id_t, frame_id_t>> evicted = replacer_->Evict();
-            if(!evicted.has_value()){ 
-                //fucking log or whatever
-                return std::nullopt; 
-            }
-            stale_page_id = evicted.value().first;
-            frame_id = evicted.value().second;
-            frame = frames_[frame_id];
-            //flush if dirty
-            if(frame->is_dirty_){
-                FlushPageUnsafe(stale_page_id);
-            } 
-            //erase stale page_id
-            page_table_.erase(stale_page_id);
+        //evict frame_id
+        std::optional<std::pair<page_id_t, frame_id_t>> evicted = replacer_->Evict();
+        if(!evicted.has_value()){ 
+            //fucking log or whatever
+            return std::nullopt; 
         }
+        stale_page_id = evicted.value().first;
+        frame_id = evicted.value().second;
+        frame = frames_[frame_id];
+        //flush if dirty
+        if(frame->is_dirty_){
+            FlushPageUnsafe(stale_page_id);
+        } 
+        //erase stale page_id
+        page_table_.erase(stale_page_id);
         
         //read page_id data into frame
         ReadRequest read_req{page_id, frame->GetDataMut(), std::promise<void>()};
@@ -371,38 +352,31 @@ auto BufferPoolManager::CheckedReadPage(page_id_t page_id, AccessType access_typ
         //DiskRequest req{std::move(read_req)};
         disk_scheduler_->Schedule_Single(std::move(read_req));
         future.get();
-        {
-            std::scoped_lock latch(*bpm_latch_);
-            page_table_[page_id] = frame_id; //link page_id and frame_id 
-        }
+        page_table_[page_id] = frame_id; //link page_id and frame_id 
         //update replacer 
         replacer_->RecordAccess(frame_id, page_id, access_type);
         replacer_->SetEvictable(frame_id, false); 
+        lock.unlock();
         return ReadPageGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);        
     }else{
     //case 2
         //get frame_id/frame from free_frames_
         frame_id_t frame_id; 
         std::shared_ptr<FrameHeader> frame; 
-        {
-            std::scoped_lock latch(*bpm_latch_);
-            frame_id = free_frames_.front();
-            free_frames_.pop_front();
-            frame = frames_[frame_id];
-        }   
+        frame_id = free_frames_.front();
+        free_frames_.pop_front();
+        frame = frames_[frame_id];
         //read page_id data into frame
         ReadRequest read_req{page_id, frame->GetDataMut(), std::promise<void>()};
         auto future = read_req.done.get_future();
         //DiskRequest req{std::move(read_req)};
         disk_scheduler_->Schedule_Single(std::move(read_req));
         future.get();
-        {
-            std::scoped_lock latch(*bpm_latch_);
-            page_table_[page_id] = frame_id; //link page_id and frame_id
-        }
+        page_table_[page_id] = frame_id; //link page_id and frame_id
         //update replacer
         replacer_->RecordAccess(frame_id, page_id, access_type);
         replacer_->SetEvictable(frame_id, false); 
+        lock.unlock();
         return ReadPageGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);
     }
 }
