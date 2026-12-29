@@ -81,7 +81,7 @@ std::optional<slot_id_t> SlottedPage::insertRecord(const char* record, uint16_t 
 	bool needs_new_slot = (slot_id == header->max_slot_id);
 
 	if(!canInsertContigious(length, needs_new_slot)){
-		if(length + sizeof(Slot) > getTotalFreeSpace()) return std::nullopt;
+		if(!canFit(length)) return std::nullopt;
 		compactify();
 		slot_id = header->max_slot_id; //every tombstone is gone, so append
 		needs_new_slot = true;
@@ -130,7 +130,7 @@ std::optional<slot_id_t> SlottedPage::insertRecordAt(slot_id_t logical_pos, cons
 	}
 
 	// (b) shift
-	if(length + sizeof(Slot) > getTotalFreeSpace()) return std::nullopt;
+	if(!canFit(length)) return std::nullopt;
 
 	if(!canInsertContigious(length, /*needs_new_slot=*/true)){
 		slot_id_t live_before = 0;
@@ -281,6 +281,10 @@ uint16_t SlottedPageView::getTotalFreeSpace() const {
 	}
 	int32_t space = static_cast<int32_t>(PAGE_SIZE) - used;
 	return (space < 0) ? 0 : static_cast<uint16_t>(space);
+}
+
+bool SlottedPageView::canFit(uint32_t record_bytes, uint16_t num_records) const {
+	return record_bytes + num_records * sizeof(Slot) <= getTotalFreeSpace();
 }
 
 bool SlottedPageView::canInsertContigious(uint16_t length, bool needs_new_slot) const {

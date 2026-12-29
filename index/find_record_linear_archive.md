@@ -1,8 +1,8 @@
 # ARCHIVED — `BPlusTree::findRecordLinear()`
 
 The pre-binary-search implementation of `findRecord()`, kept only for
-reference. Superseded by the binary-search `findRecord()` in
-`index/b_plus_tree.cpp` once `SlottedPage::insertRecordAt()` made physical
+reference. Superseded by a binary-search `findRecord()` (itself since replaced
+by `readLatchLeaf()` / `writeLatchLeaf()` plus `leafLowerBound()`) once `SlottedPage::insertRecordAt()` made physical
 slot order == key order, which is what a real binary search requires.
 
 Moved here verbatim from a comment block in `index/b_plus_tree.cpp`. It

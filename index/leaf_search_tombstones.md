@@ -1,6 +1,6 @@
 # Leaf binary search over tombstoned slots
 
-Applies to `BPlusTree::findRecord()`'s leaf-level search (`index/b_plus_tree.cpp`).
+Applies to `BPlusTree::leafLowerBound()` (`index/b_plus_tree.cpp`).
 
 Unlike the internal-node search, leaf slots CAN be tombstoned: `remove()` calls
 `deleteRecord()`, which zeroes `Slot.offset` without shifting the array (delete

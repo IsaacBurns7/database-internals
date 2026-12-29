@@ -45,6 +45,9 @@ public:
     std::pair<const char*, uint16_t> getRecord(slot_id_t slot_id) const;
     uint16_t getFreeSpace() const;
     uint16_t getTotalFreeSpace() const;
+    // whether num_records new records totalling record_bytes fit, each with a new slot
+    // (compactify() may be needed first)
+    bool canFit(uint32_t record_bytes, uint16_t num_records = 1) const;
     uint16_t getSlotCount() const;
     SlottedPageType getPageType() const;
     page_id_t getRightSibling() const; 
@@ -148,7 +151,7 @@ private:
  * Slot[pos..] up by one. Delete still tombstones rather than shifting.
  *
  * Solves: slot order == key order (ignoring tombstones), which makes
- * findRecord()'s binary search valid and lets BPlusTreeIterator::Next()
+ * leafLowerBound()'s binary search valid and lets BPlusTreeIterator::Next()
  * walk a leaf in ascending order. Matches how Postgres nbtree pages behave.
  *
  * Cost: slot_id is NOT stable. An insert before an entry changes that

@@ -1,7 +1,7 @@
 #pragma once
 
 // Shared fixture + friend accessor for BPlusTree tests, split across:
-//   - tests/index/b_plus_tree.cpp          (extractKey, findRecord)
+//   - tests/index/b_plus_tree.cpp          (extractKey, leaf lookup)
 //   - tests/index/b_plus_tree_splits.cpp   (splitRoot, end-to-end insert)
 //   - tests/index/b_plus_tree_remove.cpp   (remove)
 //   - tests/index/b_plus_tree_scan.cpp     (scan during writes)
@@ -42,9 +42,17 @@ struct BPlusTreeTestAccess {
     static auto ExtractKey(const BPlusTree& tree, const uint8_t* record, uint16_t len) -> Key {
         return tree.extractKey(record, len);
     }
-    static auto FindRecord(BPlusTree& tree, Key target) -> FindRecordMetadata {
-        return tree.findRecord(target);
+    struct LeafPosition {
+        page_id_t leaf_page;
+        slot_id_t leaf_slot;
+    };
+    // descend, then search the leaf: what get() does
+    static auto FindLeaf(BPlusTree& tree, Key target) -> LeafPosition {
+        ReadPageGuard guard = tree.readLatchLeaf(target);
+        return {guard.GetPageId(), tree.leafLowerBound(SlottedPageView(guard.GetData()), target)};
     }
+    // for trees built by hand, whose root is already an internal page
+    static void SetHeight(BPlusTree& tree, uint32_t height) { tree.height_ = height; }
     static auto SplitRoot(BPlusTree& tree, page_id_t left_child_id, Key separator_key,
                           page_id_t right_child_id) -> page_id_t {
         return tree.splitRoot(left_child_id, separator_key, right_child_id);
@@ -100,7 +108,7 @@ protected:
     }
 
     // Allocates a fresh internal page laid out as (key, child_page_id) pairs
-    // at slots (2j, 2j+1) — same layout findRecord()'s internal search expects.
+    // at slots (2j, 2j+1) — same layout childFor() expects.
     auto BuildInternalPage(const std::vector<std::pair<int64_t, page_id_t>>& entries) -> page_id_t {
         page_id_t page_id = bpm_->NewPage();
         WritePageGuard guard = bpm_->WritePage(page_id);

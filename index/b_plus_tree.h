@@ -82,11 +82,6 @@ struct SplitResult {
     Key separator;                       // owned copy, points into separator_storage
     slot_id_t pivot_pair;                // internal splits only
 };
-struct FindRecordMetadata{
-    page_id_t leaf_page; //because our IOT implementation only stores data in leaf nodes 
-    slot_id_t leaf_slot; //equals -1=2^16 if none is found... ? 
-    BTStack bt_stack;
-};
 
 class BPlusTreeIterator;
 
@@ -115,6 +110,8 @@ public:
 		// vacuum pass that merges/rebalances underfull nodes and frees the emptied pages.
 	std::pair<uint8_t*, uint16_t> get(Key target);
     BPlusTreeIterator scan(Key start, Key end);
+		// TODO(isolation): scans aren't snapshots: keys written during a scan may or may not
+		// show up. Fix with either key-range locks or MVCC.
 		// range scan — returns a cursor over [start, end], not a materialized list.
 		// see BPlusTreeIterator: touching every leaf in the range up front would
 		// require pinning them all simultaneously, which doesn't fit a bounded
@@ -123,7 +120,7 @@ private:
 	friend class BPlusTreeIterator;
 	// TEST_F generates a fresh subclass per test case, and friendship isn't
 	// inherited — a single dedicated accessor struct (defined in
-	// tests/index/b_plus_tree.cpp) lets every test reach extractKey/findRecord
+	// tests/index/b_plus_tree.cpp) lets every test reach extractKey/readLatchLeaf
 	// through one friend declaration instead of one FRIEND_TEST per test case.
 	friend struct BPlusTreeTestAccess;
 
@@ -135,8 +132,6 @@ private:
 	};
 	ChildRef childFor(const SlottedPageView& node, const Key& key) const;  // keys [1, n), key 0 = -inf
 	slot_id_t leafLowerBound(const SlottedPageView& leaf, const Key& key) const;  // tombstone-aware
-    FindRecordMetadata findRecord(Key target);
-        //only used by tests now; get/remove/scan use the LatchLeaf descents
 
 	ReadPageGuard readLatchLeaf(const Key& key);  // descent used by get() and scan()
 	WritePageGuard writeLatchLeaf(const Key& key);  // shared descent of the optimistic paths
@@ -144,7 +139,7 @@ private:
 	bool insertOptimistic(const Key& key, const uint8_t* rec, uint16_t len); //false = leaf full, nothing modified
 	void insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len);
 	bool removeOptimistic(const Key& key); //false = key not found
-	uint16_t maxPairSize() const;  // largest (key, child) pair an internal page may need to absorb
+	uint16_t maxPairSize() const;  // record bytes of the largest (key, child) pair; canFit() adds the slots
 	// split one already-latched page; parent wiring is insertIntoParent's job
 	SplitResult splitLeaf(WritePageGuard& leaf);
 	SplitResult splitInternal(WritePageGuard& node);

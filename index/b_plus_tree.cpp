@@ -133,12 +133,12 @@ bool BPlusTree::tryInsertIntoLeaf(WritePageGuard& leaf, const Key& key, const ui
 // below isn't known yet. VARCHAR keys are bounded only by the record size.
 uint16_t BPlusTree::maxPairSize() const {
     uint16_t max_key = key_type_id_ == TypeId::VARCHAR ? kMaxRecordSize : key_width_;
-    return static_cast<uint16_t>(max_key + sizeof(page_id_t) + 2 * sizeof(Slot));
+    return static_cast<uint16_t>(max_key + sizeof(page_id_t));
 }
 
-// space one (key, child) pair needs; see the canFit TODO on insertPessimistic
+// record bytes of one (key, child) pair, without its two slots
 uint16_t BPlusTree::pairSize(const Key& sep) const {
-    return static_cast<uint16_t>(sep.GetSize() + sizeof(page_id_t) + 2 * sizeof(Slot));
+    return static_cast<uint16_t>(sep.GetSize() + sizeof(page_id_t));
 }
 
 // key at key_slot, child at key_slot + 1; caller checked the room
@@ -157,6 +157,8 @@ void BPlusTree::insertPair(WritePageGuard& node, slot_id_t key_slot, const Key& 
 // ============================================================================
 
 //returns false if the record is larger than kMaxRecordSize
+// TODO(unique): reject duplicate keys. Check under the leaf's write latch, in both the
+//   optimistic and pessimistic paths, and let callers tell "duplicate" from "too large".
 bool BPlusTree::insert(uint8_t* record, uint16_t len){
     if(len > kMaxRecordSize) return false;
     Key key = extractKey(record, len);
@@ -202,32 +204,6 @@ BPlusTreeIterator BPlusTree::scan(Key start, Key end){
 // ============================================================================
 // Internals
 // ============================================================================
-
-//returns first leaf slot where key >= target
-FindRecordMetadata BPlusTree::findRecord(Key target){
-    FindRecordMetadata ret{};
-    BTStack bt_stack{};
-	// TODO(root latch): read root_page_id under shared root_latch_, drop it once the root page is latched
-	page_id_t current_page_id = root_page_id;
-	// current_page_data is a view into guard's frame: re-point it whenever guard moves
-	ReadPageGuard guard = bpm_->ReadPage(current_page_id, AccessType::Lookup);
-	SlottedPageView current_page_data(guard.GetData());
-	while (current_page_data.getPageType() != SlottedPageType::LEAF_PAGE) {
-		ChildRef next = childFor(current_page_data, target);
-        bt_stack.push_back({current_page_id, next.child_slot_in_parent});
-
-		// Latch the child before releasing the parent: the move-assign below
-		// constructs the child's guard first, then drops the parent's.
-		guard = bpm_->ReadPage(next.child, AccessType::Lookup);
-		current_page_data = SlottedPageView(guard.GetData());
-        current_page_id = next.child;
-    }
-
-    ret.leaf_page = current_page_id;
-    ret.leaf_slot = leafLowerBound(current_page_data, target);
-    ret.bt_stack = std::move(bt_stack);
-    return ret;
-}
 
 // read-crab down to the leaf, which stays latched
 ReadPageGuard BPlusTree::readLatchLeaf(const Key& key){
@@ -281,8 +257,6 @@ bool BPlusTree::removeOptimistic(const Key& key){
 }
 
 // write-crab down, release ancestors when a child is safe
-// TODO: "safe" checks (leaf: len + sizeof(Slot), internal: maxPairSize()) duplicate
-//   insertRecordAt's space check; expose a SlottedPage::canFit(len) and use it for both
 void BPlusTree::insertPessimistic(const Key& key, const uint8_t* rec, uint16_t len){
     LatchedPath path;
     path.root_lock = std::unique_lock(*root_latch_);
@@ -291,8 +265,7 @@ void BPlusTree::insertPessimistic(const Key& key, const uint8_t* rec, uint16_t l
         WritePageGuard g = bpm_->WritePage(pid, AccessType::Index);
         SlottedPageView v(g.GetData());
         bool is_leaf = v.getPageType() == SlottedPageType::LEAF_PAGE;
-        bool safe = is_leaf ? v.getTotalFreeSpace() >= len + sizeof(Slot)
-                            : v.getTotalFreeSpace() >= maxPairSize();
+        bool safe = is_leaf ? v.canFit(len) : v.canFit(maxPairSize(), 2);
         ChildRef next = is_leaf ? ChildRef{} : childFor(v, key);
         path.crumbs.push_back({std::move(g), next.child_slot_in_parent});
         if(safe) path.releaseAncestors();
@@ -401,7 +374,7 @@ void BPlusTree::insertIntoParent(LatchedPath& path, const Key& sep, page_id_t ri
     LatchedCrumb& parent = path.crumbs.back();
     // new pair goes right after the child that split: no key search
     slot_id_t key_slot = static_cast<slot_id_t>(parent.child_slot_in_parent + 1);
-    if(SlottedPageView(parent.guard.GetData()).getTotalFreeSpace() >= pairSize(sep)){
+    if(SlottedPageView(parent.guard.GetData()).canFit(pairSize(sep), 2)){
         insertPair(parent.guard, key_slot, sep, right_id);
         return;
     }
