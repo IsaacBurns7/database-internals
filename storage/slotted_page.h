@@ -65,7 +65,7 @@ protected:
 		uint16_t slot_offset = sizeof(SlottedPageHeader) + sizeof(Slot) * slot_id; 
 		Slot slot;
 		std::memcpy(&slot, data_ + slot_offset, sizeof(Slot));
-		cout << "Fetched slot with attributes... (offset=" << slot.offset << ",size=" << slot.size << '\n';
+		// cout << "Fetched slot with attributes... (offset=" << slot.offset << ",size=" << slot.size << '\n';
 		return slot; 
 	}
 	
