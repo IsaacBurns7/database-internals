@@ -2,8 +2,8 @@
 
 Latch crabbing is implemented for insert (`insertOptimistic`, then
 `insertPessimistic`) and for remove (`removeOptimistic` only; it never merges).
-Concurrent removes are tested; concurrent inserts are not yet. These problems
-remain outside it. All of them are to be done later.
+Both are tested with several threads. These problems remain outside it. All of
+them are to be done later.
 
 - **Pin budget.** With h = `height_` (a path is h + 1 pages), one pessimistic
   insert that splits every level peaks at h + 3 pins, during `splitLeaf`: the

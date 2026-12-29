@@ -245,3 +245,31 @@ TEST_F(BPlusTreeInsertTest, GetDuringInsertsNeverMissesExistingKeys) {
     std::iota(ids.begin(), ids.end(), 0);
     ExpectAllFound(tree, ids);
 }
+
+// threads insert interleaved ids, so they split the same leaves and race to split the root
+TEST_F(BPlusTreeInsertTest, ConcurrentInsertsKeepEveryKey) {
+    constexpr int64_t kNumIds = 20000;
+    constexpr int kNumWriters = 4;
+    BPlusTree tree = MakeEmptyTree();
+
+    std::atomic<int64_t> failed{0};
+    std::vector<std::thread> writers;
+    for (int w = 0; w < kNumWriters; ++w) {
+        writers.emplace_back([&, w] {
+            std::vector<int64_t> mine;
+            for (int64_t id = w; id < kNumIds; id += kNumWriters) mine.push_back(id);
+            std::shuffle(mine.begin(), mine.end(), std::mt19937(w));
+            for (int64_t id : mine) {
+                auto rec = MakeRecord(id, id * 10);
+                if (!tree.insert(rec.data(), static_cast<uint16_t>(rec.size()))) ++failed;
+            }
+        });
+    }
+    for (auto& writer : writers) writer.join();
+
+    EXPECT_EQ(failed, 0);
+    std::vector<int64_t> ids(kNumIds);
+    std::iota(ids.begin(), ids.end(), 0);
+    ExpectAllFound(tree, ids);
+    ExpectScanAscending(tree, ids);  // also proves the sibling links survived the races
+}
