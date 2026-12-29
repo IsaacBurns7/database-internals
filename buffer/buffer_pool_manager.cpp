@@ -248,6 +248,7 @@ auto BufferPoolManager::CheckedWritePage(page_id_t page_id, AccessType access_ty
         //DiskRequest req{std::move(read_req)};
         disk_scheduler_->Schedule_Single(std::move(read_req));
         future.get();
+        frame->pin_count_.store(1); //for the guard returned below
         page_table_[page_id] = frame_id; //link page_id and frame_id 
         //update replacer 
         replacer_->RecordAccess(frame_id, page_id, access_type);
@@ -269,6 +270,7 @@ auto BufferPoolManager::CheckedWritePage(page_id_t page_id, AccessType access_ty
 
         disk_scheduler_->Schedule_Single(std::move(read_req));
         future.get();
+        frame->pin_count_.store(1); //for the guard returned below
         page_table_[page_id] = frame_id; //link page_id and frame_id
         //update replacer
         replacer_->RecordAccess(frame_id, page_id, access_type);
@@ -352,6 +354,7 @@ auto BufferPoolManager::CheckedReadPage(page_id_t page_id, AccessType access_typ
         //DiskRequest req{std::move(read_req)};
         disk_scheduler_->Schedule_Single(std::move(read_req));
         future.get();
+        frame->pin_count_.store(1); //for the guard returned below
         page_table_[page_id] = frame_id; //link page_id and frame_id 
         //update replacer 
         replacer_->RecordAccess(frame_id, page_id, access_type);
@@ -372,6 +375,7 @@ auto BufferPoolManager::CheckedReadPage(page_id_t page_id, AccessType access_typ
         //DiskRequest req{std::move(read_req)};
         disk_scheduler_->Schedule_Single(std::move(read_req));
         future.get();
+        frame->pin_count_.store(1); //for the guard returned below
         page_table_[page_id] = frame_id; //link page_id and frame_id
         //update replacer
         replacer_->RecordAccess(frame_id, page_id, access_type);

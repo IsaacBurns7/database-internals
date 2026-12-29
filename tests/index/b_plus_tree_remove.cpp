@@ -10,7 +10,7 @@ class BPlusTreeRemoveTest : public BPlusTreeTest {
 protected:
     void SetUp() override {
         BPlusTreeTest::SetUp();
-        // big enough that nothing is evicted (see the open BPM pin-count bug)
+        // big enough that nothing is evicted (see the open ArcReplacer ghost bug)
         bpm_ = std::make_shared<BufferPoolManager>(kBigPoolFrames, dm_);
     }
 

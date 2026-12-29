@@ -136,13 +136,12 @@ void ReadPageGuard::Flush() {
  */
 void ReadPageGuard::Drop() { 
     if(!is_valid_) return; 
-    if(frame_->pin_count_.fetch_sub(1) == 1){
+    {
+        // unpin under the latch: else another thread could re-pin before SetEvictable(true)
         std::scoped_lock sl(*bpm_latch_);
-        replacer_->SetEvictable(frame_->frame_id_, true);
+        if(frame_->pin_count_.fetch_sub(1) == 1) replacer_->SetEvictable(frame_->frame_id_, true);
         //if frame_->rwlatch_.unlock_shared is not guarded, then the replacer can evict without the latch being dropped... 
             //undefined under C++ memory model??? 
-        frame_->rwlatch_.unlock_shared();
-    }else{
         frame_->rwlatch_.unlock_shared();
     }
     frame_.reset();
@@ -310,13 +309,14 @@ void WritePageGuard::Flush() {
  */
 void WritePageGuard::Drop() {
     if(!is_valid_) return;
-    if(frame_->pin_count_.fetch_sub(1) == 1){
+    {
+        // same as ReadPageGuard::Drop: unpin under the latch
         std::scoped_lock sl(*bpm_latch_);
-        replacer_->SetEvictable(frame_->frame_id_, true);
+        if(frame_->pin_count_.fetch_sub(1) == 1) replacer_->SetEvictable(frame_->frame_id_, true);
+        // DIFFERENCE: unlock() instead of ReadPageGuard's unlock_shared() — a WritePageGuard
+        // holds the frame's rwlatch_ in exclusive mode, not shared mode.
+        frame_->rwlatch_.unlock();
     }
-    // DIFFERENCE: unlock() instead of ReadPageGuard's unlock_shared() — a WritePageGuard
-    // holds the frame's rwlatch_ in exclusive mode, not shared mode.
-    frame_->rwlatch_.unlock();
     frame_.reset();
     replacer_.reset();
     bpm_latch_.reset();

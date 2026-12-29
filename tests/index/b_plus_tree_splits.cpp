@@ -59,8 +59,8 @@ class BPlusTreeInsertTest : public BPlusTreeTest {
 protected:
     void SetUp() override {
         BPlusTreeTest::SetUp();
-        // Big enough that nothing is evicted: sidesteps the open BPM pin-count bug
-        // (pages reloaded from disk never become evictable).
+        // Big enough that nothing is evicted: sidesteps the open ArcReplacer ghost bug
+        // (see index/latch_crabbing.md).
         bpm_ = std::make_shared<BufferPoolManager>(kBigPoolFrames, dm_);
     }
 
