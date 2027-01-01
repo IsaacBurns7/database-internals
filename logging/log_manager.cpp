@@ -3,8 +3,10 @@
 #include <cstring>
 #include <mutex>
 #include <span>
+#include <vector>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -13,9 +15,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-//at startup, find end of valid log by scanning until a record fails its checksum, truncating torn tail 
-LogManager::LogManager(std::string absolute_log_file_path){
-}
 //append records to in-memory log buffer, assign monotonically increasing LSNs
 lsn_t LogManager::append(LogRecordHeader &lrh, std::span<const std::byte> before,
 		std::span<const std::byte> after){
@@ -106,18 +105,18 @@ lsn_t LogManager::log_checkpoint_begin() {
 	return append(lrh, {}, {}); 
 }
 
-/* CHECKPT_END payload (follows LogRecordHeader; before_len = after_len = 0, length lives in lrh.size)
+/* CHECKPT_END payload: the ATT is the before-image, the DPT is the after-image
  *
- * ┌───────────────┬───────────────┬──────────────────────────┬──────────────────────────┐
- * │ att_count u32 │ dpt_count u32 │ AttEntry[att_count] (24B)│ DptEntry[dpt_count] (16B)│
- * └───────────────┴───────────────┴──────────────────────────┴──────────────────────────┘
+ * ┌──────────────────────┬──────────────────────────┬──────────────────────────┐
+ * │ LogRecordHeader (64B)│ AttEntry[att_count] (24B)│ DptEntry[dpt_count] (16B)│
+ * └──────────────────────┴──────────────────────────┴──────────────────────────┘
  *
  * AttEntry: tx_id u64 | last_lsn u64 | status u8 | reserved[7] (zeroed)
  * DptEntry: page_id u32 | reserved u32 (zeroed) | rec_lsn u64
  *
- * lrh.size == sizeof(LogRecordHeader) + 8 + 24*att_count + 16*dpt_count  (reader validates this)
+ * Counts aren't stored: att_count = before_len / 24, dpt_count = after_len / 16
  * Entries may be misaligned in the read buffer => read with memcpy, not reinterpret_cast.
- * Entries are sorted by key (tx_id / page_id) so output is reproducible.
+ * Entries are in unordered_map iteration order, not sorted.
  */
 //CHECKPT_END payload entries (format documented above log_checkpoint_end in log_manager.cpp)
 lsn_t LogManager::log_checkpoint_end(std::unordered_map<txid_t, lsn_t> ATT,
@@ -129,8 +128,11 @@ lsn_t LogManager::log_checkpoint_end(std::unordered_map<txid_t, lsn_t> ATT,
 	lrh.crc = 0; //must be 0 while computing so the reader can reproduce it
 	std::memset(lrh.reserved, 0, sizeof(lrh.reserved));
  	
-	std::vector<std::byte> before_img_ATT(sizeof(AttEntry) * ATT.size());
-	std::vector<std::byte> after_img_DPT(sizeof(DptEntry) * DPT.size());
+	//TODO: look into the reserve() problem from the Logan Smith video 
+	std::vector<std::byte> before_img_ATT; 
+	std::vector<std::byte> after_img_DPT; 
+	before_img_ATT.reserve(sizeof(AttEntry) * ATT.size());
+	after_img_DPT.reserve(sizeof(DptEntry) * DPT.size());
 	for(const auto& [txid, lastLSN] : ATT){ 
 		uint8_t status = 0; //default runnning => where to get this from...? maybe I have to modify ATT 
 		AttEntry entry{txid, lastLSN, status, }; 
@@ -221,7 +223,73 @@ void append_durable(const std::filesystem::path& path,
 	}
 }
 
+//reads exactly n bytes at offset; false if the file ends first
+bool read_exact(int fd, std::byte* dst, size_t n, uint64_t offset) {
+	while(n > 0){
+		ssize_t got = ::pread(fd, dst, n, static_cast<off_t>(offset)); 
+		if(got < 0){
+			if(errno == EINTR) continue; 
+			fail("pread log"); 
+		}
+		if(got == 0) return false; 
+		dst += got; 
+		n -= static_cast<size_t>(got); 
+		offset += static_cast<uint64_t>(got); 
+	}
+	return true; 
+}
+
 } // namespace
+
+//at startup, find end of valid log by scanning until a record fails its checksum, truncating torn tail 
+LogManager::LogManager(std::string absolute_log_file_path)
+	: absolute_log_file_path(absolute_log_file_path), currentLSN(0), 
+	append_buffer_base_offset(0), append_buffer_fill_offset(0), durable_end_offset(0), 
+	flushedLSN(0), flushing_(false) {
+	int raw = ::open(absolute_log_file_path.c_str(), O_RDWR | O_CLOEXEC); 
+	if(raw < 0){
+		if(errno == ENOENT) return; //fresh log, append_durable creates the file 
+		fail("open log"); 
+	}
+	Fd fd(raw); 
+	struct stat st; 
+	if(::fstat(fd.fd, &st) != 0) fail("fstat log"); 
+	const uint64_t file_size = static_cast<uint64_t>(st.st_size); 
+
+	uint64_t offset = 0; //end of the last valid record 
+	lsn_t last_lsn = 0; 
+	std::vector<std::byte> payload; //before + after images 
+	while(file_size - offset >= sizeof(LogRecordHeader)){
+		LogRecordHeader lrh; 
+		if(!read_exact(fd.fd, reinterpret_cast<std::byte*>(&lrh), sizeof(lrh), offset)) break; 
+
+		const uint64_t payload_len = uint64_t{lrh.before_len} + lrh.after_len; 
+		if(lrh.size != sizeof(lrh) + payload_len) break; //also catches a zeroed tail (size == 0) 
+		if(payload_len > file_size - offset - sizeof(lrh)) break; //torn record 
+		if(lrh.lsn != last_lsn + 1) break; 
+
+		payload.resize(payload_len); 
+		if(!read_exact(fd.fd, payload.data(), payload_len, offset + sizeof(lrh))) break; 
+		const uint32_t stored_crc = lrh.crc; 
+		lrh.crc = 0; //was 0 when append computed it 
+		uint32_t crc = crc32c::extend(crc32c::kInit, reinterpret_cast<const std::byte*>(&lrh), sizeof(lrh)); 
+		crc = crc32c::finalize(crc32c::extend(crc, payload.data(), payload_len)); 
+		if(crc != stored_crc) break; 
+
+		last_lsn = lrh.lsn; 
+		offset += lrh.size; 
+	}
+
+	//TODO: look into partial recovery, mid-log corruption also drops the valid records after it 
+	if(offset < file_size){
+		if(::ftruncate(fd.fd, static_cast<off_t>(offset)) != 0) fail("ftruncate log"); 
+		if(sync_fd(fd.fd, true) != 0) fail("fsync log"); 
+	}
+	currentLSN = last_lsn; 
+	flushedLSN = last_lsn; 
+	append_buffer_base_offset = offset; 
+	durable_end_offset = offset; 
+}
 
 std::pair<lsn_t, uint32_t> LogManager::copy_to_fill_buffer() { //could have them pass in a span + offset 
 	std::scoped_lock<std::mutex> lck(mtx); 
