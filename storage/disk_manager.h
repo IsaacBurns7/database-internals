@@ -93,6 +93,10 @@ public:
      */
     void writePage(page_id_t page_id, const char* data);
 
+    //TODO(checkpointer): fsync the database file, making every earlier writePage() durable.
+    //Called once per checkpoint, not per write.
+    //void sync();
+
     /*
      * Reads exactly PAGE_SIZE bytes from offset (page_id * PAGE_SIZE) into
      * `data`. Uses pread(). `data` must point to a PAGE_SIZE buffer (i.e.
