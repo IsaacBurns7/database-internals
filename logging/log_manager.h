@@ -154,6 +154,8 @@ private:
 			std::span<const std::byte> after = {});
 	//header-only txn records (BEGIN / COMMIT / ABORT / END), differ only by type + prev_lsn
 	lsn_t log_txn_record(txid_t tx_id, LogType type, lsn_t prev_lsn);
+	//moves append_buffer into fill_buffer under mtx; returns {currentLSN, bytes copied}
+	std::pair<lsn_t, uint32_t> copy_to_fill_buffer(); 
 	std::string absolute_log_file_path; //INVARIANT: exists prior
 		//preallocate the log file in large chunks, fdatasync doesn't also have to persist file-size metadata on every flush, which "roughly doubles the cost" - i don't believe that, but claude does... 
 		//rewriting partially filled tail block on the next flush is safe, as the previously durable bytes should be identical 

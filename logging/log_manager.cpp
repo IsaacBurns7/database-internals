@@ -28,7 +28,7 @@ lsn_t LogManager::append(LogRecordHeader &lrh, std::span<const std::byte> before
 	if(append_buffer_fill_offset + lrh.size > APPEND_BUFFER_SIZE){ 
 		return INVALID_LSN; //you gotta flush first buddy 
 	}
-	lrh.lsn = currentLSN++; 
+	lrh.lsn = ++currentLSN; 
 
 	std::byte* rec = append_buffer + append_buffer_fill_offset; 
 	std::memcpy(rec, &lrh, sizeof(lrh)); 
@@ -184,12 +184,61 @@ int sync_fd(int fd, bool meta) {
 #endif
 }
 
+//appends buf to path and fsyncs before returning
+void append_durable(const std::filesystem::path& path,
+                    std::span<const std::byte> buf) {
+	int raw = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC, 0644); 
+	bool created = raw >= 0; 
+	if(!created){
+		if(errno != EEXIST) fail("open"); 
+		raw = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC); 
+		if(raw < 0) fail("open"); 
+	}
+	Fd fd(raw);
+	const std::byte* p = buf.data(); 
+	size_t left = buf.size();; 
+	while(left > 0){
+		ssize_t n = ::write(fd.fd, p, left); 
+		if(n < 0){
+			if(errno == EINTR) continue; 
+			fail("write"); 
+		}
+		p += n; 
+		left -= static_cast<std::size_t>(n);
+	}
+
+	//DO NOT RETRY ON FAILURE! FAILURE IS FATAL! 
+	if(sync_fd(fd.fd, false) != 0) fail("fsync"); 
+
+	if(created){
+		auto parent = path.parent_path(); 
+		if(parent.empty()) parent = "."; 
+		Fd dir(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); 
+		if(dir.fd < 0) fail("open dir"); 
+		if(sync_fd(dir.fd, true != 0)) fail("fsync dir"); 
+	}
+}
+
 } // namespace
 
 constexpr uint32_t INVALID_LOG_OFFSET = UINT32_MAX; 
+std::pair<lsn_t, uint32_t> LogManager::copy_to_fill_buffer() { //could have them pass in a span + offset 
+	std::scoped_lock<std::mutex> lck(mtx); 
+	std::memcpy(fill_buffer, append_buffer, append_buffer_fill_offset);
+	std::memset(append_buffer, 0, append_buffer_fill_offset); 
+	uint32_t fill_buffer_offset = append_buffer_fill_offset; 
+	append_buffer_fill_offset = 0; 
+	return {currentLSN, fill_buffer_offset}; 
+}
+
 void LogManager::flush_to(lsn_t target) {
-	if(target > currentLSN){
-		printf("Requested a flush to %llu, currentLSN = %llu", target, currentLSN);  
+	{
+		std::scoped_lock<std::mutex> lck(mtx); 
+		if(target > currentLSN){
+			//TODO: return a failure instead 
+			printf("Requested a flush to %llu, currentLSN = %llu\n", target, currentLSN);  
+			return; 
+		}
 	}
 //for each thread, wait on condition_variable cv (get_flushed_LSN > target) 
 //become leader? 
@@ -223,73 +272,24 @@ void LogManager::flush_to(lsn_t target) {
 		return offset; 
 	};
 
-	auto copy_to_fill_buffer = [&]() -> std::pair<lsn_t, uint32_t> { //instead of &, could have them pass in a span + offset 
-		std::scoped_lock<std::mutex> lck(mtx); 
-		std::memcpy(fill_buffer, append_buffer, append_buffer_fill_offset);
-		std::memset(append_buffer, 0, append_buffer_fill_offset); 
-		uint32_t fill_buffer_offset = append_buffer_fill_offset; 
-		append_buffer_fill_offset = 0; 
-		return {currentLSN, fill_buffer_offset}; 
-	};
-
-
-	auto append_durable = [](const std::filesystem::path& path,
-                    std::span<const std::byte> buf) {
-		int raw = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC, 0644); 
-		bool created = raw >= 0; 
-		if(!created){
-			if(errno != EEXIST) fail("open"); 
-			raw = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC); 
-			if(raw < 0) fail("open"); 
-		}
-		Fd fd(raw);
-		const std::byte* p = buf.data(); 
-		size_t left = buf.size();; 
-		while(left > 0){
-			ssize_t n = ::write(fd.fd, p, left); 
-			if(n < 0){
-				if(errno == EINTR) continue; 
-				fail("write"); 
-			}
-			p += n; 
-			left -= static_cast<std::size_t>(n);
-		}
-
-		//DO NOT RETRY ON FAILURE! FAILURE IS FATAL! 
-		if(sync_fd(fd.fd, false) != 0) fail("fsync"); 
-
-		if(created){
-			auto parent = path.parent_path(); 
-			if(parent.empty()) parent = "."; 
-			Fd dir(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); 
-			if(dir.fd < 0) fail("open dir"); 
-			if(sync_fd(dir.fd, true != 0)) fail("fsync dir"); 
-		}
-	};
-
 	//leader, waiter system 
-	auto wait_durable = [&](){
-		std::unique_lock lck(flush_mtx_); 
-		while(flushedLSN < target){
-			if(!flushing_){
-				flushing_ = true; 
-				lck.unlock(); //don't hold flush state... ? 
-				auto [batch_end_LSN, fill_buffer_offset] = copy_to_fill_buffer(); //
-				std::filesystem::path path{absolute_log_file_path}; 
-				std::span<const std::byte> buf(fill_buffer, fill_buffer_offset); 
-				append_durable(path, buf);
-				lck.lock(); 
-				flushedLSN = batch_end_LSN; 
-				flushing_ = false; 
-				flush_cv_.notify_all();
-			}else{
-				flush_cv_.wait(lck, [&]{
-						return flushedLSN >= target || !flushing_; 
-					});
-			}
+	std::unique_lock lck(flush_mtx_); 
+	while(flushedLSN < target){
+		if(!flushing_){
+			flushing_ = true; 
+			lck.unlock(); //don't hold flush state... ? 
+			auto [batch_end_LSN, fill_buffer_offset] = copy_to_fill_buffer(); //
+			std::filesystem::path path{absolute_log_file_path}; 
+			std::span<const std::byte> buf(fill_buffer, fill_buffer_offset); 
+			append_durable(path, buf);
+			lck.lock(); 
+			flushedLSN = batch_end_LSN; 
+			flushing_ = false; 
+			flush_cv_.notify_all();
+		}else{
+			flush_cv_.wait(lck, [&]{
+					return flushedLSN >= target || !flushing_; 
+				});
 		}
-	};
-	//wow this is ugly and dishonest... 
-
-	wait_durable(); 
+	}
 }
