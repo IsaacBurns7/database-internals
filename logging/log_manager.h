@@ -121,7 +121,7 @@ public:
 	//at startup, find end of valid log by scanning until a record fails its checksum, truncating torn tail 
 	LogManager(std::string absolute_log_file_path); 
 	lsn_t inline get_flushed_LSN(){ return flushedLSN; }
-	lsn_t inline get_current_LSN(){ return currentLSN; }
+	lsn_t inline get_current_LSN(){ std::scoped_lock<std::mutex> lck(mtx); return currentLSN; }
 	//append records to in-memory log buffer, assign monotonically increasing LSNs
 	//void log_update(txid_t tx_id, LogOp op, page_id_t page_id, uint16_t len, uint16_t offset, std::byte* before_img, std::byte* after_img);
 	lsn_t log_update(txid_t tx_id, LogOp op, page_id_t page_id, 

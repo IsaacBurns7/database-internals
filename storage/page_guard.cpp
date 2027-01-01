@@ -116,11 +116,7 @@ auto ReadPageGuard::IsDirty() const -> bool {
  */
 void ReadPageGuard::Flush() {
     ENSURE(is_valid_, "tried to flush an invalid page guard");
-    std::promise<void> done;
-    auto future = done.get_future();
-    frame_->is_dirty_ = false;
-	disk_scheduler_->Schedule_Single(WriteRequest{page_id_, frame_->GetDataMut(), std::move(done)});
-    future.get(); //block until the background thread finishes the write
+    frame_->ScheduleWrite(page_id_, *disk_scheduler_).get(); //block until the background thread finishes the write
 }
 
 /**
@@ -267,7 +263,7 @@ auto WritePageGuard::GetData() const -> const char * {
  */
 auto WritePageGuard::GetDataMut() -> char * {
   ENSURE(is_valid_, "tried to use an invalid write guard");
-  frame_->is_dirty_ = true; 
+  frame_->MarkDirty();
   return frame_->GetDataMut();
 }
 
@@ -286,14 +282,9 @@ auto WritePageGuard::IsDirty() const -> bool {
  * TODO(P1): Add implementation.
  */
 void WritePageGuard::Flush() {
-    // Same as ReadPageGuard::Flush — no DIFFERENCE. WriteRequest::data needs a mutable
-    // char* regardless of guard type, so this is identical logic either way.
+    // Same as ReadPageGuard::Flush — no DIFFERENCE.
     ENSURE(is_valid_, "tried to flush an invalid page guard");
-    std::promise<void> done;
-    auto future = done.get_future();
-    frame_->is_dirty_ = false;
-	disk_scheduler_->Schedule_Single(WriteRequest{page_id_, frame_->GetDataMut(), std::move(done)});
-    future.get(); //block until the background thread finishes the write
+    frame_->ScheduleWrite(page_id_, *disk_scheduler_).get(); //block until the background thread finishes the write
 }
 
 /**

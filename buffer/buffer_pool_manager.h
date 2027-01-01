@@ -1,5 +1,6 @@
 #pragma once
 
+#include <future>
 #include <list>
 #include <memory>
 #include <shared_mutex>
@@ -9,12 +10,13 @@
 
 #include "buffer/arc_replacer.h"
 #include "common/config.h"
-// #include "recovery/log_manager.h"
+#include "common/types.h"
 #include "storage/disk_scheduler.h"
 #include "storage/page.h"
 #include "storage/page_guard.h"
 
 class BufferPoolManager;
+class LogManager;
 class ReadPageGuard;
 class WritePageGuard;
 
@@ -49,12 +51,17 @@ class FrameHeader {
   friend class WritePageGuard;
 
  public:
-  explicit FrameHeader(frame_id_t frame_id);
+  // log_manager may be null (no WAL); it must outlive the frame
+  explicit FrameHeader(frame_id_t frame_id, LogManager *log_manager = nullptr);
 
  private:
   auto GetData() const -> const char *;
   auto GetDataMut() -> char *;
   void Reset();
+  void MarkDirty();  // sets rec_lsn_ if the page was clean
+  // The only way a dirty page may reach disk: flushes the log up to the page's LSN, then
+  // schedules the write. Keep the frame pinned until the future is ready.
+  auto ScheduleWrite(page_id_t page_id, DiskScheduler &disk_scheduler) -> std::future<void>;
 
   /** @brief The frame ID / index of the frame this header represents. */
   const frame_id_t frame_id_; //do I need this?? 
@@ -67,6 +74,12 @@ class FrameHeader {
 
   /** @brief The dirty flag. */
   std::atomic<bool> is_dirty_;
+
+  // recLSN: no log record before this one is missing from the page on disk. Goes in the DPT.
+  // Only meaningful while is_dirty_; INVALID_LSN without a log manager.
+  std::atomic<lsn_t> rec_lsn_{INVALID_LSN};
+
+  LogManager *const log_manager_;
 
   /**
    * @brief A pointer to the data of the page that this frame holds.
@@ -96,7 +109,8 @@ class FrameHeader {
  */
 class BufferPoolManager {
  public:
-  BufferPoolManager(size_t num_frames, DiskManager *disk_manager); //LogManager *log_manager = nullptr);
+  // log_manager may be null (no WAL); it must outlive the pool
+  BufferPoolManager(size_t num_frames, DiskManager *disk_manager, LogManager *log_manager = nullptr);
   ~BufferPoolManager();
 
   auto Size() const -> size_t;
@@ -168,13 +182,6 @@ class BufferPoolManager {
 
   /** @brief A pointer to the disk scheduler. Shared with the page guards for flushing. */
   std::shared_ptr<DiskScheduler> disk_scheduler_;
-
-  /**
-   * @brief A pointer to the log manager.
-   *
-   * Note: Please ignore this for P1.
-   */
-//   LogManager *log_manager_ __attribute__((__unused__));
 
   /**
    * TODO(P1): You may add additional private members and helper functions if you find them necessary.

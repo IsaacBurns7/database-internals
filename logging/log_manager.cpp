@@ -185,7 +185,7 @@ struct Fd {
 
 // meta: true = also flush metadata (used for directories).
 int sync_fd(int fd, bool meta) {
-#ifdef MAC
+#ifdef __APPLE__
     (void)meta;
     // F_FULLFSYNC flushes the drive's write cache. Some filesystems
     // (network, FAT) don't support it, so fall back to fsync.

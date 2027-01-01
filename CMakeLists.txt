@@ -37,6 +37,10 @@ add_library(storage_logic
     storage/page_guard.cpp
 )
 
+add_library(logging_logic
+    logging/log_manager.cpp
+)
+
 add_library(type_logic
 	type/type.cpp
   type/column.cpp
@@ -57,9 +61,12 @@ add_library(buffer_logic
 # is where searches for "common/..." or "storage/..." should start.
 target_include_directories(common_logic INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(storage_logic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(logging_logic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(type_logic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(index_logic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} storage_logic)
 target_include_directories(buffer_logic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} storage_logic)
+# the BPM flushes the log before writing dirty pages
+target_link_libraries(buffer_logic PUBLIC logging_logic)
 # --- 3. Main Executable ---
 # add_executable(storage_viz tests/storage_viz.cpp)
 # target_link_libraries(storage_viz PRIVATE storage_logic)

@@ -6,7 +6,9 @@
 #include "buffer/arc_replacer.h"
 #include "common/config.h"
 #include "common/macros.h"
+#include "logging/log_manager.h"
 #include "storage/disk_scheduler.h"
+#include "storage/page_header.h"
 
 /**
  * @brief The constructor for a `FrameHeader` that initializes all fields to default values.
@@ -15,7 +17,8 @@
  *
  * @param frame_id The frame ID / index of the frame we are creating a header for.
  */
-FrameHeader::FrameHeader(frame_id_t frame_id) : frame_id_(frame_id), data_(PAGE_SIZE, 0) { Reset(); }
+FrameHeader::FrameHeader(frame_id_t frame_id, LogManager *log_manager)
+    : frame_id_(frame_id), log_manager_(log_manager), data_(PAGE_SIZE, 0) { Reset(); }
 
 /**
  * @brief Get a raw const pointer to the frame's data.
@@ -38,6 +41,26 @@ void FrameHeader::Reset() {
   std::fill(data_.begin(), data_.end(), 0);
   pin_count_.store(0);
   is_dirty_ = false;
+  rec_lsn_ = INVALID_LSN;
+}
+
+void FrameHeader::MarkDirty() {
+  // The change isn't logged yet, so its record will get this LSN or a later one.
+  if (!is_dirty_ && log_manager_ != nullptr) rec_lsn_ = log_manager_->get_current_LSN() + 1;
+  is_dirty_ = true;
+}
+
+auto FrameHeader::ScheduleWrite(page_id_t page_id, DiskScheduler &disk_scheduler) -> std::future<void> {
+  is_dirty_ = false;
+  if (log_manager_ != nullptr) {
+    PageHeader header;
+    std::memcpy(&header, data_.data(), sizeof(header));
+    ENSURE(log_manager_->flush_to(header.lsn), "page LSN was never assigned by the log manager");
+  }
+  WriteRequest write_req{page_id, data_.data(), std::promise<void>()};
+  auto future = write_req.done.get_future();
+  disk_scheduler.Schedule_Single(std::move(write_req));
+  return future;
 }
 
 /**
@@ -59,12 +82,11 @@ void FrameHeader::Reset() {
  * @param disk_manager The disk manager.
  * @param log_manager The log manager. Please ignore this for P1.
  */
-BufferPoolManager::BufferPoolManager(size_t num_frames, DiskManager *disk_manager) //LogManager *log_manager)
+BufferPoolManager::BufferPoolManager(size_t num_frames, DiskManager *disk_manager, LogManager *log_manager)
     : num_frames_(num_frames),
       bpm_latch_(std::make_shared<std::mutex>()),
       replacer_(std::make_shared<ArcReplacer>(num_frames)),
       disk_scheduler_(std::make_shared<DiskScheduler>(disk_manager)) {
-    //   log_manager_(log_manager) {
   // Not strictly necessary...
   std::scoped_lock latch(*bpm_latch_);
 
@@ -77,7 +99,7 @@ BufferPoolManager::BufferPoolManager(size_t num_frames, DiskManager *disk_manage
   // Initialize all of the frame headers, and fill the free frame list with all possible frame IDs (since all frames are
   // initially free).
   for (size_t i = 0; i < num_frames_; i++) {
-    frames_.push_back(std::make_shared<FrameHeader>(i));
+    frames_.push_back(std::make_shared<FrameHeader>(i, log_manager));
     free_frames_.push_back(static_cast<int>(i));
   }
 }
@@ -463,18 +485,13 @@ auto BufferPoolManager::FlushPageUnsafe(page_id_t page_id) -> bool {
     frame_id_t frame_id = it->second;
     std::shared_ptr<FrameHeader> frame = frames_[frame_id];
 	//if its not dirty, return true here? 
-    frame->is_dirty_ = false; 
 	frame->pin_count_++; 
 	replacer_->SetEvictable(frame_id, false);
 		//can't evict until frame buffer is written by disk scheduler 
 		//b/c otherwise page X maps to frame X, frame X, page X is evicted and frame X is sent to free_frames_
 		//then, frame X is remapped to page Y, and page Y's data is written to frame X's buffer 
 		//then, the disk scheduler writes frame->GetDataMut(), which is page Y's data
-    //send write request to disk_scheduler 
-    WriteRequest write_req{page_id, frame->GetDataMut(), std::promise<void>()};
-    auto future = write_req.done.get_future();
-    disk_scheduler_->Schedule_Single(std::move(write_req));
-    future.get();
+    frame->ScheduleWrite(page_id, *disk_scheduler_).get();
 	if(--frame->pin_count_ == 0)
 		replacer_->SetEvictable(frame_id, true);
     return true; 
@@ -519,10 +536,8 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
  * TODO(P1): Add implementation
  */
 void BufferPoolManager::FlushAllPagesUnsafe() { 
-	std::vector<DiskRequest> requests; //writerequest is a std variant 
 	std::vector<std::future<void>> futures; 
-	std::vector<frame_id_t> pinned;
-	requests.reserve(frames_.size()); 
+	std::vector<std::pair<page_id_t, frame_id_t>> pinned;
 	futures.reserve(frames_.size()); 
 	pinned.reserve(frames_.size()); 
 	{
@@ -530,22 +545,18 @@ void BufferPoolManager::FlushAllPagesUnsafe() {
 		for(auto& [page_id, frame_id]: page_table_){
 			std::shared_ptr<FrameHeader> frame = frames_[frame_id]; 
 			if(!frame->is_dirty_) continue; 
-			frame->is_dirty_ = false; 
 			frame->pin_count_++;
 			replacer_->SetEvictable(frame_id, false);
-			pinned.push_back(frame_id);
-			WriteRequest write_req{page_id, frame->GetDataMut(), std::promise<void>()};
-			futures.push_back(write_req.done.get_future()); 
-			requests.push_back(std::move(write_req));
+			pinned.push_back({page_id, frame_id});
 		}
 	}
-	disk_scheduler_->Schedule(std::move(requests));
+	for(auto [page_id, fid]: pinned) futures.push_back(frames_[fid]->ScheduleWrite(page_id, *disk_scheduler_));
 	for(auto& future: futures){
 		future.get(); 
 	}
 	{
 		std::scoped_lock latch(*bpm_latch_);
-		for(auto fid: pinned) 
+		for(auto [page_id, fid]: pinned) 
 			if(--frames_[fid]->pin_count_ == 0)
 				replacer_->SetEvictable(fid, true);
 	}
