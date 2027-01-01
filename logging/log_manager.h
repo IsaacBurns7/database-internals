@@ -143,7 +143,8 @@ public:
 			//first waiter is leader, write everything in buffer so far
 			//all other waiters have a condition variable for their requested target (get_flushed_LSN)
 			//when leader is done, notify_all() => if target achieved, return, otherwise become try to become leader / fall asleep if u fail
-	void flush_to(lsn_t target); 
+	//true => durable up to target, false => target was never assigned (nothing flushed)
+	[[nodiscard]] bool flush_to(lsn_t target); 
 	//forward iterator that scans from a specified begin_LSN till end of log
 	
 	//REMEMBER fsync is failure => ABORT! 

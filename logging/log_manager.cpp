@@ -35,7 +35,7 @@ lsn_t LogManager::append(LogRecordHeader &lrh, std::span<const std::byte> before
 	while(append_buffer_fill_offset + lrh.size > APPEND_BUFFER_SIZE){ 
 		const lsn_t last = currentLSN; 
 		lck.unlock(); //flush_to locks mtx 
-		flush_to(last); 
+		(void)flush_to(last); //last is already assigned, so this can't fail 
 		lck.lock(); //another thread may have refilled the buffer, so check again 
 	}
 	lrh.lsn = ++currentLSN; 
@@ -310,14 +310,10 @@ std::pair<lsn_t, uint32_t> LogManager::copy_to_fill_buffer() { //could have them
 	return {currentLSN, fill_buffer_offset}; 
 }
 
-void LogManager::flush_to(lsn_t target) {
+bool LogManager::flush_to(lsn_t target) {
 	{
 		std::scoped_lock<std::mutex> lck(mtx); 
-		if(target > currentLSN){
-			//TODO: return a failure instead 
-			printf("Requested a flush to %llu, currentLSN = %llu\n", target, currentLSN);  
-			return; 
-		}
+		if(target > currentLSN) return false; 
 	}
 //for each thread, wait on condition_variable cv (get_flushed_LSN > target) 
 //become leader? 
@@ -348,4 +344,5 @@ void LogManager::flush_to(lsn_t target) {
 				});
 		}
 	}
+	return true; 
 }
