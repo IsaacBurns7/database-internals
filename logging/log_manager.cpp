@@ -10,7 +10,8 @@
 #include <cerrno>
 #include <cstddef>
 #include <filesystem>
-#include <system_error>
+#include <cstdio>
+#include <cstdlib>
 
 //at startup, find end of valid log by scanning until a record fails its checksum, truncating torn tail 
 LogManager::LogManager(std::string absolute_log_file_path){
@@ -164,9 +165,10 @@ struct Fd {
     Fd& operator=(const Fd&) = delete;
 };
 
-//this later can be a std::abort() if we end up catching errors... 
+//log I/O failure is fatal: print what failed + errno, then abort
 [[noreturn]] void fail(const char* what) {
-    throw std::system_error(errno, std::generic_category(), what);
+    std::perror(what);
+    std::abort();
 }
 
 // meta: true = also flush metadata (used for directories).
@@ -215,13 +217,12 @@ void append_durable(const std::filesystem::path& path,
 		if(parent.empty()) parent = "."; 
 		Fd dir(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); 
 		if(dir.fd < 0) fail("open dir"); 
-		if(sync_fd(dir.fd, true != 0)) fail("fsync dir"); 
+		if(sync_fd(dir.fd, true) != 0) fail("fsync dir"); 
 	}
 }
 
 } // namespace
 
-constexpr uint32_t INVALID_LOG_OFFSET = UINT32_MAX; 
 std::pair<lsn_t, uint32_t> LogManager::copy_to_fill_buffer() { //could have them pass in a span + offset 
 	std::scoped_lock<std::mutex> lck(mtx); 
 	std::memcpy(fill_buffer, append_buffer, append_buffer_fill_offset);
@@ -249,29 +250,6 @@ void LogManager::flush_to(lsn_t target) {
 		//if it fails, panic 
 	//notify_all(cv)
 	
-	auto find_offset = [&](lsn_t target_LSN) -> uint32_t{
-		std::scoped_lock<std::mutex> lck(mtx); 
-		lsn_t lsn_found = 0; 
-		uint32_t offset = 0; 
-		while(lsn_found != target_LSN && 
-				offset < sizeof(append_buffer) + sizeof(LogRecordHeader)){
-			LogRecordHeader *lrh = (LogRecordHeader*)(append_buffer + offset); 
-#ifdef DEBUG 
-			printf("At offset %d, found lsn %llu\n", offset, lsn_found); 
-#endif 
-			lsn_found = lrh->lsn; 
-			offset += lrh->size; 
-		}
-		if(offset >= sizeof(append_buffer) + sizeof(LogRecordHeader)){
-			printf("Offset at end of append buffer, could not find target lsn: %llu\n", target);  
-			return INVALID_LOG_OFFSET; 
-		}
-		LogRecordHeader *target_lrh = (LogRecordHeader*)(append_buffer + offset); 
-		offset += target_lrh->size; //offset now includes log w/ target lsn 
-		std::memcpy(fill_buffer, append_buffer, offset); 
-		return offset; 
-	};
-
 	//leader, waiter system 
 	std::unique_lock lck(flush_mtx_); 
 	while(flushedLSN < target){
