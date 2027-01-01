@@ -8,6 +8,7 @@
 
 #include "buffer/buffer_pool_manager.h"
 #include "storage/disk_manager.h"
+#include "storage/page_header.h"
 
 // Eviction tests: more pages than frames, so pages are written out and reloaded.
 class BufferPoolEvictionTest : public ::testing::Test {
@@ -34,14 +35,14 @@ protected:
             ids.push_back(bpm_->NewPage());
             auto guard = bpm_->CheckedWritePage(ids.back());
             ASSERT_TRUE(guard.has_value()) << "no evictable frame for page " << i;
-            std::memcpy(guard->GetDataMut(), &i, sizeof(i));
+            std::memcpy(guard->GetDataMut() + sizeof(PageHeader), &i, sizeof(i));
         }
         for (int round = 0; round < 3; ++round) {
             for (int i = 0; i < num_pages; ++i) {
                 auto guard = bpm_->CheckedReadPage(ids[i]);
                 ASSERT_TRUE(guard.has_value()) << "no evictable frame for page " << i;
                 int value = -1;
-                std::memcpy(&value, guard->GetData(), sizeof(value));
+                std::memcpy(&value, guard->GetData() + sizeof(PageHeader), sizeof(value));
                 ASSERT_EQ(value, i);
             }
         }

@@ -15,6 +15,10 @@
 #include "buffer/buffer_pool_manager.h"
 #include "storage/disk_manager.h"
 #include "storage/disk_scheduler.h"
+#include "storage/page_header.h"
+
+// tests write page contents after the header, which the BPM reads
+static constexpr size_t kBodySize = PAGE_SIZE - sizeof(PageHeader);
 
 // ReadPageGuard/WritePageGuard only ever hand out valid instances through BufferPoolManager
 // (their constructors are private, friended only to it). Since CheckedReadPage/CheckedWritePage
@@ -80,12 +84,12 @@ TEST_F(PageGuardTest, WriteGuardMutationIsVisibleThroughReadGuardOnSameFrame) {
 
   {
     auto wguard = BufferPoolManager::MakeTestWriteGuard(1, frame, replacer_, bpm_latch_, disk_scheduler_);
-    std::memcpy(wguard.GetDataMut(), "hello", 6);
+    std::memcpy(wguard.GetDataMut() + sizeof(PageHeader), "hello", 6);
   }  // drops, releasing the exclusive lock so the read guard below can take it shared.
 
   auto rguard = BufferPoolManager::MakeTestReadGuard(1, frame, replacer_, bpm_latch_, disk_scheduler_);
-  EXPECT_STREQ(rguard.GetData(), "hello");
-  EXPECT_STREQ(rguard.As<char>(), "hello");
+  EXPECT_STREQ(rguard.GetData() + sizeof(PageHeader), "hello");
+  EXPECT_STREQ(rguard.As<char>() + sizeof(PageHeader), "hello");
 }
 
 TEST_F(PageGuardTest, IsDirtyReflectsFrameState) {
@@ -304,7 +308,7 @@ TEST_F(PageGuardTest, WriteGuardFlushWritesDataAndClearsDirtyFlag) {
   BufferPoolManager::SetTestFramePinCount(frame, 1);
 
   auto guard = BufferPoolManager::MakeTestWriteGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);
-  std::memset(guard.GetDataMut(), 'Z', PAGE_SIZE);
+  std::memset(guard.GetDataMut() + sizeof(PageHeader), 'Z', kBodySize);
   BufferPoolManager::SetTestFrameDirty(frame, true);
 
   guard.Flush();
@@ -313,9 +317,9 @@ TEST_F(PageGuardTest, WriteGuardFlushWritesDataAndClearsDirtyFlag) {
   char read_buf[PAGE_SIZE];
   disk_manager_->readPage(page_id, read_buf);
 
-  char expected[PAGE_SIZE];
-  std::memset(expected, 'Z', PAGE_SIZE);
-  EXPECT_EQ(std::memcmp(read_buf, expected, PAGE_SIZE), 0);
+  char expected[kBodySize];
+  std::memset(expected, 'Z', kBodySize);
+  EXPECT_EQ(std::memcmp(read_buf + sizeof(PageHeader), expected, kBodySize), 0);
 }
 
 TEST_F(PageGuardTest, ReadGuardFlushWritesUnderlyingFrameData) {
@@ -325,7 +329,7 @@ TEST_F(PageGuardTest, ReadGuardFlushWritesUnderlyingFrameData) {
 
   {
     auto wguard = BufferPoolManager::MakeTestWriteGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);
-    std::memset(wguard.GetDataMut(), 'Q', PAGE_SIZE);
+    std::memset(wguard.GetDataMut() + sizeof(PageHeader), 'Q', kBodySize);
   }
   BufferPoolManager::SetTestFrameDirty(frame, true);
 
@@ -336,9 +340,9 @@ TEST_F(PageGuardTest, ReadGuardFlushWritesUnderlyingFrameData) {
   char read_buf[PAGE_SIZE];
   disk_manager_->readPage(page_id, read_buf);
 
-  char expected[PAGE_SIZE];
-  std::memset(expected, 'Q', PAGE_SIZE);
-  EXPECT_EQ(std::memcmp(read_buf, expected, PAGE_SIZE), 0);
+  char expected[kBodySize];
+  std::memset(expected, 'Q', kBodySize);
+  EXPECT_EQ(std::memcmp(read_buf + sizeof(PageHeader), expected, kBodySize), 0);
 }
 
 // ============================================================================

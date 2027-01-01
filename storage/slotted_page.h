@@ -1,6 +1,7 @@
 #pragma once
 #include "common/types.h"
 #include "common/config.h"
+#include "storage/page_header.h"
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -12,26 +13,23 @@
 
 using std::cout;
 
-enum SlottedPageType: uint8_t{ 
-	// master, //custom impl 
-	INTERNAL_PAGE,
-	LEAF_PAGE,
-	// freelist, //tracks empty pages 
-	// overflow //for like 10KB strings  
-};
+using SlottedPageType = PageType;
 
-struct alignas(8) SlottedPageHeader {
-    page_id_t page_id;      // 4 bytes - Offset 0
-    lsn_t lsn;              // 4 bytes - Offset 4
-    uint32_t check_sum;     // 4 bytes - Offset 8
-    uint16_t max_slot_id;    // 2 bytes - Offset 12
-	uint16_t free_space_ptr;// 2 bytes - Offset 14, first free space for the next record
-    SlottedPageType page_type;     // 1 byte  - Offset 16
-    page_id_t left_sibling; //4 bytes - offset 17
-    page_id_t right_sibling; //4 bytes - offset 21
-    char padding[3];
-    //does this fill in padding?
-};
+//TODO: slot bookkeeping and B+ tree sibling links are two different layers, but both live in
+//this header. The sibling links could move to a B+ tree page header on top of this one.
+struct SlottedPageHeader {
+    PageHeader base;          //  0  must stay first
+    uint16_t   max_slot_id;   // 24  slot bookkeeping
+    uint16_t   free_space_ptr;// 26  start of the record heap, which grows down
+    page_id_t  left_sibling;  // 28  B+ tree leaves
+    page_id_t  right_sibling; // 32
+    uint8_t    reserved[4];   // 36
+};                            // 40
+
+static_assert(sizeof(SlottedPageHeader) == 40);
+static_assert(offsetof(SlottedPageHeader, base) == 0);
+static_assert(std::is_standard_layout_v<SlottedPageHeader>);
+static_assert(std::has_unique_object_representations_v<SlottedPageHeader>); // no padding
 
 //need size for variable-length records (strings!!!)
 struct Slot{

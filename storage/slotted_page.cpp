@@ -26,7 +26,7 @@ using std::cout;
  * Physical layout of Page::data_[PAGE_SIZE]:
  *
  *   ┌──────────────────────────────────────────────────────────┐
- *   │  PageHeader (fixed size, at offset 0)                    │
+ *   │  SlottedPageHeader (fixed size, starts with PageHeader)  │
  *   │    page_type, slot_count, free_space_ptr, lsn, ...       │
  *   ├──────────────────────────────────────────────────────────┤
  *   │  Slot[0]  { offset: uint16, length: uint16 }             │
@@ -48,12 +48,12 @@ using std::cout;
 
 void SlottedPage::init(page_id_t assigned_id, SlottedPageType type) {
 	// 1. Create the header with 'zeroed' or 'initial' metadata
-	SlottedPageHeader header;
-	header.page_id = assigned_id;
-	header.page_type = type;
+	SlottedPageHeader header{};
+	header.base.page_id = assigned_id;
+	header.base.page_type = type;
 	header.max_slot_id = 0;
-	header.lsn = 0;        // Initial state
-	header.check_sum = 0;  // Will be computed on Disk Write
+	header.base.lsn = 0;        // Initial state
+	header.base.check_sum = 0;  // Will be computed on Disk Write
 	header.free_space_ptr = PAGE_SIZE; //right wall (heap) for records
     header.left_sibling = INVALID_PAGE_ID; 
     header.right_sibling = INVALID_PAGE_ID;
@@ -300,7 +300,7 @@ uint16_t SlottedPageView::getSlotCount() const{
 
 SlottedPageType SlottedPageView::getPageType() const {
 	const SlottedPageHeader* header = GetHeader();
-	return header->page_type;
+	return header->base.page_type;
 }
 
 page_id_t SlottedPageView::getRightSibling() const {

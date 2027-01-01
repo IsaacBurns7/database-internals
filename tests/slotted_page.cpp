@@ -34,6 +34,17 @@ TEST_F(SlottedPageTest, InitializationTest) {
     EXPECT_LT(page->getFreeSpace(), PAGE_SIZE);
 }
 
+// the BPM reads PageHeader from any page, without knowing it's slotted
+TEST_F(SlottedPageTest, InitFillsUniversalPageHeader) {
+    page->init(TEST_PAGE_ID, SlottedPageType::LEAF_PAGE);
+
+    PageHeader header;
+    std::memcpy(&header, buffer, sizeof(header));
+    EXPECT_EQ(header.page_id, TEST_PAGE_ID);
+    EXPECT_EQ(header.page_type, PageType::LEAF_PAGE);
+    EXPECT_EQ(header.lsn, 0);
+}
+
 // 2. Basic Insert and Retrieval
 TEST_F(SlottedPageTest, InsertAndGetTest) {
     page->init(TEST_PAGE_ID, SlottedPageType::LEAF_PAGE);
