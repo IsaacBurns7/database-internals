@@ -5,13 +5,35 @@ LogRecordHeader currently has two enums over the LogType and LogOperation. LogOp
     The before image of a checkpoint end log is the ATT, whereas the after image is the DPT. 
 LogManager currently batches flushes with a leader that syncs the entire append buffer to the fill buffer, with all other threads waiting on the lock being dropped. Upon wakeup, they check if their targetLSN has been satisfied before they try to acquire the lock. 
 
-The next 2 things that must happen are 
-1. The B+ Tree, which is the only class capable of modifying logical rows, must log all of its operations correctly. 
-2. The Buffer Pool Manager, which is the class responsible for moving pages out of system memory, to ensure that if a dirty page is to move out of system memory into secondary storage, its most recently updated LSN must also be moved out of system memory into secondary storage beforehand. ARIES relies on this 1 singular invariant. 
+# Friday, January 1
 
-Other things that will come up later: 
-1. TransactionManager, which must log transactions properly. I believe it sits between the B+ Tree and any layer that requires atomicity, which I believe will probably be the query exeuctor... 
-2. RecoveryManager, which initially must perform Analysis, Redo, and Undo for all non-SMO operations. This will be quite difficult and have to be tested thoroughly. 
-3. Extend RecoveryManager to SMOs. 
+The B+ Tree now goes through the BPM, so logging can be wired into both.
 
-I'm sure I've missed a few things, but for now, this will suffice. I will re inspect my assumptions after I complete the specified modifications to the BPM and B+ Tree. 
+Decision: **single writer first**. Only one writing transaction runs at a time until abort and recovery are correct, then add exclusive key locks held until the transaction ends. Latches alone aren't enough: if T1 deletes key 5, T2 inserts key 5 and commits, then T1 aborts, T1's undo can't put key 5 back.
+
+TransactionManager sits beside the B+ Tree, not between it and the query executor. The executor calls begin / commit / abort, then passes the transaction into the tree (`tree.insert(txn, record, len)`), which needs its tx_id and prev_lsn to log.
+
+## Order
+
+1. **BPM flush rule.** A dirty page's LSN must be durable before the page is written; ARIES relies on this invariant.
+    - Dirty pages are written from 4 places: `FlushPageUnsafe`, `FlushAllPagesUnsafe`, and `Flush()` on both page guards. Route them through one function that calls `flush_to` first.
+    - Track recLSN (first LSN to dirty the page) per frame, for the DPT.
+2. **Transaction + TransactionManager, begin / commit only.**
+    - begin: assign an id, log BEGIN, add to the ATT.
+    - commit: log COMMIT, `flush_to(commit_lsn)`, log END, remove from the ATT.
+3. **B+ Tree logging for simple inserts and deletes.** Append the record and set the page header's lsn while still holding the write latch.
+4. **Split logging and a persisted root.**
+    - One redo-only record per split, holding the after-image of every page it touched, so the CRC makes it all-or-nothing.
+    - Keep all of those pages latched until the record is logged. `POOL_SIZE` = 5 is too small for this.
+    - Persist `root_page_id`, otherwise a root split is lost on restart.
+5. **Abort with CLRs.**
+    - log ABORT, undo newest first with one CLR per undo, log END. No flush needed.
+    - Undo from an in-memory list on the transaction: LSNs are counters, not file offsets, so prev_lsn can't be followed on disk yet.
+    - Undo searches by key, not slot: slots shift, and a split may have moved the row.
+    - LogManager needs a way to log a CLR.
+6. **RecoveryManager**: Analysis, Redo and Undo, including splits. Test thoroughly, then continue with the rest of components.md.
+    - Needs LogManager to read records back, and an LSN => file offset map built during the scan.
+    - New transaction ids must start above the highest one in the log.
+    - Before checkpoints: the ATT snapshot needs each transaction's real status (always 0 right now).
+
+Later: key locks for concurrent writers.
