@@ -35,5 +35,6 @@ TransactionManager sits beside the B+ Tree, not between it and the query executo
     - Needs LogManager to read records back, and an LSN => file offset map built during the scan.
     - New transaction ids must start above the highest one in the log.
     - Before checkpoints: the ATT snapshot needs each transaction's real status (always 0 right now).
+    - Before checkpoints: fsync the database file once per checkpoint, before the master record points to it. `DiskManager::writePage` only does a pwrite, so a page can be marked clean, and left out of the DPT, while a power failure could still lose it. Also cover pages whose writes are still in progress: they're marked clean before the write finishes.
 
 Later: key locks for concurrent writers.
