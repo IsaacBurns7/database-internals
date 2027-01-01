@@ -113,8 +113,8 @@ struct LogRecordView{
  * otherwise the tree must be traversed from root and undo the page where it lives... 
  */
 
-#define APPEND_BUFFER_SIZE (64 << 1) << 20 //(64 MiB) 
-#define FILL_BUFFER_SIZE (64 << 1) << 20 //(64 MiB)
+#define APPEND_BUFFER_SIZE (64 << 20) //(64 MiB) 
+#define FILL_BUFFER_SIZE (64 << 20) //(64 MiB)
 
 class LogManager{
 public:

@@ -16,17 +16,27 @@
 #include <cstdlib>
 
 //append records to in-memory log buffer, assign monotonically increasing LSNs
+//a full buffer is flushed here, not reported: flushing is the caller's only remedy. 
+//if callers had more than one choice, the failure would go in the return type (ex. std::expected)
 lsn_t LogManager::append(LogRecordHeader &lrh, std::span<const std::byte> before,
 		std::span<const std::byte> after){
+	const size_t total = sizeof(lrh) + before.size() + after.size(); 
+	if(total > APPEND_BUFFER_SIZE){ //can never fit, even after a flush 
+		fprintf(stderr, "Log record of %zu bytes is larger than the append buffer\n", total); 
+		std::abort(); 
+	}
 	lrh.before_len = before.size(); 
 	lrh.after_len = after.size(); 
-	lrh.size = sizeof(lrh) + before.size() + after.size(); 
+	lrh.size = total; 
 	lrh.crc = 0; //must be 0 while computing so the reader can reproduce it
 	std::memset(lrh.reserved, 0, sizeof(lrh.reserved));
 
-	std::scoped_lock<std::mutex> lck(mtx); 
-	if(append_buffer_fill_offset + lrh.size > APPEND_BUFFER_SIZE){ 
-		return INVALID_LSN; //you gotta flush first buddy 
+	std::unique_lock<std::mutex> lck(mtx); 
+	while(append_buffer_fill_offset + lrh.size > APPEND_BUFFER_SIZE){ 
+		const lsn_t last = currentLSN; 
+		lck.unlock(); //flush_to locks mtx 
+		flush_to(last); 
+		lck.lock(); //another thread may have refilled the buffer, so check again 
 	}
 	lrh.lsn = ++currentLSN; 
 
